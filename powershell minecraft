@@ -1,0 +1,2651 @@
+& {
+$ErrorActionPreference = 'Stop'
+if (-not ('PsMc3DRT' -as [type])) {
+$code = @'
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+
+public class PsMc3DRT
+{
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int n);
+    [DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr h, out uint m);
+    [DllImport("kernel32.dll")] static extern bool SetConsoleMode(IntPtr h, uint m);
+    [DllImport("kernel32.dll")] static extern bool SetConsoleOutputCP(uint cp);
+    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
+    [DllImport("user32.dll", CharSet = CharSet.Auto)] static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
+
+    const int CS = 16, WY = 32, SEA = 10;
+    const int WIN_R = 3, WIN_D = 7;
+
+    // 0 Air, 1 Grass, 2 Dirt, 3 Stone, 4 Cobble, 5 Wood, 6 Leaves, 7 Planks, 8 Water,
+    // 9 Sand, 10 Coal, 11 Iron, 12 Dia, 13 Bedrock, 14 Table, 15 Torch, 16 DiaBlk,
+    // 17 Wool, 18 Glass, 19 DoorClosed, 20 DoorOpen, 21 Chest, 22 TNT, 23 Furnace, 24 FurnaceLit
+    static readonly string[] BName = {
+        "Air","Grass","Dirt","Stone","Cobble","Wood","Leaves","Planks","Water",
+        "Sand","CoalOre","IronOre","DiaOre","Bedrock","Table","Torch","DiaBlk",
+        "Wool","Glass","Door","OpenDoor","Chest","TNT","Furnace","LitFurnace"
+    };
+    // Break time in seconds by hand
+    static readonly float[] BTime = {
+        0f, 0.70f, 0.65f, 2.20f, 2.00f, 1.20f, 0.35f, 1.10f, 99f,
+        0.60f, 2.50f, 3.20f, 4.40f, 999f, 1.15f, 0.25f, 2.80f,
+        0.55f, 0.55f, 1.10f, 1.10f, 1.30f, 0.45f, 2.00f, 2.00f
+    };
+    static readonly int[] BTier = {
+        0,0,0,1,1,0,0,0,9,0,1,2,3,9,0,0,2,0,0,0,0,0,0,1,1
+    };
+    static readonly string[] BDrop = {
+        "","Dirt","Dirt","Cobble","Cobble","Wood","Leaves","Planks","",
+        "Sand","Coal","Iron","Diamond","","Table","Torch","DiaBlk",
+        "Wool","Glass","Door","Door","Chest","TNT","Furnace","Furnace"
+    };
+
+    class Chunk {
+        public int CX, CZ;
+        public byte[] Blocks = new byte[CS * WY * CS];
+        public byte[] Sun = new byte[CS * WY * CS];
+        public byte[] Torch = new byte[CS * WY * CS];
+        public int[] Surf = new int[CS * CS];
+    }
+
+    class ItemDef {
+        public string Key, Name, Type;
+        public int Tier, Power, BlockId;
+        public float Speed;
+        public byte R, G, B;
+        public ItemDef(string k, string n, string t, int tr, int pw, float spd, int bid, byte r, byte g, byte b) {
+            Key = k; Name = n; Type = t; Tier = tr; Power = pw; Speed = spd; BlockId = bid; R = r; G = g; B = b;
+        }
+    }
+
+    class Recipe {
+        public string Name, OutKey, Desc;
+        public int Qty;
+        public bool NeedTable;
+        public string[] CostKeys;
+        public int[] CostVals;
+        public Recipe(string n, string o, int q, bool nt, string d, string[] ck, int[] cv) {
+            Name = n; OutKey = o; Qty = q; NeedTable = nt; Desc = d; CostKeys = ck; CostVals = cv;
+        }
+    }
+
+    // 0 Pig, 1 Sheep, 2 Cow, 3 Chicken, 4 Zombie, 5 Creeper, 6 Drop, 7 Particle, 8 PrimedTNT
+    class Entity {
+        public int Kind;
+        public float X, Y, Z, VX, VY, VZ, Yaw, Radius, Height;
+        public int HP, MaxHP;
+        public float HitFlash, AITimer, Fuse, Life, WalkCycle, BurnTimer;
+        public string DropKey;
+        public byte R, G, B;
+        public bool Alive;
+    }
+
+    static Dictionary<long, Chunk> chunks;
+    static HashSet<long> lootedChests;
+    static Chunk[] activeChunks;
+    static int winOriginCX, winOriginCZ;
+    static int[] lightQ;
+    static bool lightDirty;
+    static int seed;
+    static Random rng;
+
+    static float px, py, pz, vx, vy, vz, yaw, pitch;
+    static float coyoteTime, jumpBuf;
+    static int hp, maxHp;
+    static float hurtCd, hitCd, walkPhase, handAnim, gameTime, dayClock;
+    static bool craftOpen, running, hdMode, farView, rtEnabled;
+    static int timeMode; // 0 Auto, 1 Day, 2 Sunset, 3 Night
+    static string selKey, msg;
+    static int hbPage;
+    static Dictionary<string, int> inv;
+    static Dictionary<string, ItemDef> items;
+    static string[] hbOrder;
+    static Recipe[] recipes;
+    static List<Entity> ents;
+
+    static bool hasAimBlk;
+    static int aimBX, aimBY, aimBZ, placeBX, placeBY, placeBZ;
+    static float aimBDist, aimHitX, aimHitY, aimHitZ;
+    static Entity aimEnt;
+
+    static int mineX, mineY, mineZ;
+    static float mineProgress, mineChipTimer, mineSwingPhase, mineDecayTimer;
+    static bool isMining;
+    static float spawnTimer;
+
+    static int curWinW, curWinH, vw, vh, pixW, pixH;
+    static byte[] pixR, pixG, pixB;
+    static byte[] pixFgR, pixFgG, pixFgB;
+    static byte[] pixCh;
+    static float[] zbuf;
+    static byte[] outBuf;
+    static int outPos;
+    static Stream stdout;
+
+    static float fpsDisp, fpsAccum;
+    static int fpsFrames;
+
+    static float ClampF(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+    static int ClampI(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+    static byte ClampB(float v) { return v <= 0f ? (byte)0 : (v >= 255f ? (byte)255 : (byte)v); }
+    static long ChunkKey(int cx, int cz) { return (((long)cx) << 32) | (uint)cz; }
+    static long BlockKey(int x, int y, int z) { return (((long)(x & 0xFFFFF)) << 28) | (((long)(z & 0xFFFFF)) << 8) | (uint)(y & 0xFF); }
+
+    static string Pad(string s, int w) {
+        if (s == null) s = "";
+        if (s.Length > w) return s.Substring(0, w);
+        return s.PadRight(w);
+    }
+
+    static int GetInv(string k) {
+        int v; return inv.TryGetValue(k, out v) ? v : 0;
+    }
+    static void AddInv(string k, int n) {
+        if (string.IsNullOrEmpty(k)) return;
+        int cur = GetInv(k) + n;
+        if (cur < 0) cur = 0;
+        inv[k] = cur;
+    }
+
+    static int Hash2D(int x, int z, int s) {
+        unchecked {
+            int h = x * 374761393 + z * 668265263 + s * 1442695041;
+            h = (h ^ (h >> 13)) * 1274126177;
+            return h ^ (h >> 16);
+        }
+    }
+    static double ValueNoise(double x, double z, int s) {
+        int ix = (int)Math.Floor(x), iz = (int)Math.Floor(z);
+        double fx = x - ix, fz = z - iz;
+        double ux = fx * fx * (3.0 - 2.0 * fx);
+        double uz = fz * fz * (3.0 - 2.0 * fz);
+        double n00 = (Hash2D(ix, iz, s) & 0xFFFF) / 65535.0;
+        double n10 = (Hash2D(ix + 1, iz, s) & 0xFFFF) / 65535.0;
+        double n01 = (Hash2D(ix, iz + 1, s) & 0xFFFF) / 65535.0;
+        double n11 = (Hash2D(ix + 1, iz + 1, s) & 0xFFFF) / 65535.0;
+        double nx0 = n00 + (n10 - n00) * ux;
+        double nx1 = n01 + (n11 - n01) * ux;
+        return nx0 + (nx1 - nx0) * uz;
+    }
+    static int SampleHeight(int wx, int wz) {
+        double n1 = ValueNoise(wx * 0.032, wz * 0.032, seed + 11) * 9.0;
+        double n2 = ValueNoise(wx * 0.085, wz * 0.085, seed + 29) * 3.5;
+        double n3 = ValueNoise(wx * 0.19, wz * 0.19, seed + 53) * 1.4;
+        int sy = ClampI((int)Math.Floor(6.5 + n1 + n2 + n3), 6, 21);
+        int dSpawn = Math.Abs(wx - 4) + Math.Abs(wz - 4);
+        if (dSpawn < 18) {
+            if (sy < 12) sy = 12;
+            if (sy > 13 && dSpawn < 12) sy = 13;
+        }
+        return sy;
+    }
+
+    static void SetChunkBlk(Chunk c, int lx, int y, int lz, byte id) {
+        if (lx < 0 || lx >= CS || lz < 0 || lz >= CS || y < 0 || y >= WY) return;
+        c.Blocks[(y << 8) | (lz << 4) | lx] = id;
+    }
+    static byte GetChunkBlk(Chunk c, int lx, int y, int lz) {
+        if (lx < 0 || lx >= CS || lz < 0 || lz >= CS || y < 0 || y >= WY) return 0;
+        return c.Blocks[(y << 8) | (lz << 4) | lx];
+    }
+
+    static void StampCabin(Chunk c, int lx0, int lz0) {
+        int baseY = Math.Max(SEA + 1, c.Surf[(lz0 << 4) | lx0]);
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                int x = lx0 + dx, z = lz0 + dz;
+                for (int y = baseY - 3; y < baseY; y++) SetChunkBlk(c, x, y, z, 4);
+                SetChunkBlk(c, x, baseY, z, 7);
+                for (int y = baseY + 1; y <= baseY + 6; y++) SetChunkBlk(c, x, y, z, 0);
+            }
+        }
+        for (int y = baseY + 1; y <= baseY + 3; y++) {
+            for (int dx = -3; dx <= 3; dx++) {
+                for (int dz = -3; dz <= 3; dz++) {
+                    bool ex = (dx == -3 || dx == 3), ez = (dz == -3 || dz == 3);
+                    if (!ex && !ez) continue;
+                    byte b = (ex && ez) ? (byte)5 : (byte)7;
+                    if (dz == -3 && dx == 0 && (y == baseY + 1 || y == baseY + 2)) b = 19; // Door
+                    if (y == baseY + 2 && ((ex && (dz == -1 || dz == 1)) || (dz == 3 && (dx == -1 || dx == 1)))) b = 18;
+                    SetChunkBlk(c, lx0 + dx, y, lz0 + dz, b);
+                }
+            }
+        }
+        for (int dx = -3; dx <= 3; dx++)
+            for (int dz = -3; dz <= 3; dz++)
+                SetChunkBlk(c, lx0 + dx, baseY + 4, lz0 + dz, 5);
+        for (int dx = -2; dx <= 2; dx++)
+            for (int dz = -2; dz <= 2; dz++)
+                SetChunkBlk(c, lx0 + dx, baseY + 5, lz0 + dz, 7);
+        // Interior interactive blocks
+        SetChunkBlk(c, lx0 + 2, baseY + 1, lz0 + 2, 14); // Table
+        SetChunkBlk(c, lx0 + 1, baseY + 1, lz0 + 2, 23); // Furnace
+        SetChunkBlk(c, lx0 - 2, baseY + 1, lz0 + 2, 21); // Chest
+        SetChunkBlk(c, lx0 - 2, baseY + 1, lz0 - 2, 15); // Torch
+        SetChunkBlk(c, lx0 + 2, baseY + 1, lz0 - 2, 15);
+        SetChunkBlk(c, lx0 - 1, baseY + 1, lz0 - 4, 15);
+        SetChunkBlk(c, lx0 + 1, baseY + 1, lz0 - 4, 15);
+    }
+
+    static void StampWell(Chunk c, int lx0, int lz0) {
+        int baseY = Math.Max(SEA + 1, c.Surf[(lz0 << 4) | lx0]);
+        for (int dx = -1; dx <= 2; dx++) {
+            for (int dz = -1; dz <= 2; dz++) {
+                int x = lx0 + dx, z = lz0 + dz;
+                for (int y = baseY - 3; y <= baseY; y++) SetChunkBlk(c, x, y, z, 4);
+                for (int y = baseY + 1; y <= baseY + 5; y++) SetChunkBlk(c, x, y, z, 0);
+                bool rim = (dx == -1 || dx == 2 || dz == -1 || dz == 2);
+                if (rim) SetChunkBlk(c, x, baseY + 1, z, 4);
+                else { SetChunkBlk(c, x, baseY, z, 8); SetChunkBlk(c, x, baseY - 1, z, 8); }
+            }
+        }
+        int[] xo = { -1, 2, -1, 2 }, zo = { -1, -1, 2, 2 };
+        for (int i = 0; i < 4; i++) {
+            SetChunkBlk(c, lx0 + xo[i], baseY + 2, lz0 + zo[i], 5);
+            SetChunkBlk(c, lx0 + xo[i], baseY + 3, lz0 + zo[i], 5);
+        }
+        for (int dx = -1; dx <= 2; dx++)
+            for (int dz = -1; dz <= 2; dz++)
+                SetChunkBlk(c, lx0 + dx, baseY + 4, lz0 + dz, 7);
+        SetChunkBlk(c, lx0 - 1, baseY + 2, lz0, 15);
+    }
+
+    static void StampTower(Chunk c, int lx0, int lz0) {
+        int baseY = Math.Max(SEA + 1, c.Surf[(lz0 << 4) | lx0]);
+        for (int dx = -2; dx <= 2; dx++)
+            for (int dz = -2; dz <= 2; dz++) {
+                int x = lx0 + dx, z = lz0 + dz;
+                for (int y = baseY - 3; y <= baseY; y++) SetChunkBlk(c, x, y, z, 4);
+                for (int y = baseY + 1; y <= baseY + 9; y++) SetChunkBlk(c, x, y, z, 0);
+            }
+        for (int y = baseY + 1; y <= baseY + 7; y++) {
+            for (int dx = -2; dx <= 2; dx++) {
+                for (int dz = -2; dz <= 2; dz++) {
+                    bool edge = (dx == -2 || dx == 2 || dz == -2 || dz == 2);
+                    if (!edge) continue;
+                    byte b = ((dx + dz + y) % 3 == 0) ? (byte)3 : (byte)4;
+                    if (dz == -2 && dx == 0 && (y == baseY + 1 || y == baseY + 2)) b = 19;
+                    if (y == baseY + 4 && (dx == 0 || dz == 0)) b = 18;
+                    SetChunkBlk(c, lx0 + dx, y, lz0 + dz, b);
+                }
+            }
+        }
+        for (int dx = -2; dx <= 2; dx++)
+            for (int dz = -2; dz <= 2; dz++) {
+                SetChunkBlk(c, lx0 + dx, baseY + 7, lz0 + dz, 4);
+                bool edge = (dx == -2 || dx == 2 || dz == -2 || dz == 2);
+                if (edge && ((dx + dz) & 1) == 0) SetChunkBlk(c, lx0 + dx, baseY + 8, lz0 + dz, 4);
+            }
+        SetChunkBlk(c, lx0, baseY + 1, lz0 + 1, 21);     // Chest
+        SetChunkBlk(c, lx0 - 1, baseY + 1, lz0 + 1, 22); // TNT
+        SetChunkBlk(c, lx0 + 1, baseY + 1, lz0 + 1, 15);
+        SetChunkBlk(c, lx0, baseY + 8, lz0, 15);
+    }
+
+    static void StampRuin(Chunk c, int lx0, int lz0, Random crng) {
+        int baseY = Math.Max(SEA + 1, c.Surf[(lz0 << 4) | lx0]);
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                SetChunkBlk(c, lx0 + dx, baseY, lz0 + dz, 4);
+                bool edge = (dx == -2 || dx == 2 || dz == -2 || dz == 2);
+                if (edge && crng.Next(100) < 65) {
+                    int h = 1 + crng.Next(3);
+                    for (int y = 1; y <= h; y++) SetChunkBlk(c, lx0 + dx, baseY + y, lz0 + dz, (crng.Next(2) == 0) ? (byte)4 : (byte)3);
+                }
+            }
+        }
+        SetChunkBlk(c, lx0, baseY + 1, lz0, 21);
+        SetChunkBlk(c, lx0 + 1, baseY + 1, lz0, 22);
+    }
+
+    static Chunk GenerateChunk(int cx, int cz) {
+        Chunk c = new Chunk();
+        c.CX = cx; c.CZ = cz;
+        Random crng = new Random(Hash2D(cx, cz, seed + 777));
+
+        for (int lz = 0; lz < CS; lz++) {
+            int wz = (cz << 4) + lz;
+            for (int lx = 0; lx < CS; lx++) {
+                int wx = (cx << 4) + lx;
+                int sy = SampleHeight(wx, wz);
+                c.Surf[(lz << 4) | lx] = sy;
+                for (int y = 0; y < WY; y++) {
+                    byte id = 0;
+                    if (y == 0) id = 13;
+                    else if (y < sy - 3) {
+                        id = 3;
+                        int r = crng.Next(1000);
+                        if (y <= 3 && r < 26) id = 12;
+                        else if (y <= 7 && r < 66) id = 11;
+                        else if (r < 122) id = 10;
+                    } else if (y < sy) id = (sy <= SEA) ? (byte)9 : (byte)2;
+                    else if (y == sy) id = (sy <= SEA) ? (byte)9 : (byte)1;
+                    else if (y <= SEA) id = 8;
+                    SetChunkBlk(c, lx, y, lz, id);
+                }
+            }
+        }
+
+        // Cave pocket
+        if (crng.Next(100) < 55) {
+            int kx = 3 + crng.Next(10), kz = 3 + crng.Next(10);
+            int ky = 2 + crng.Next(5), kr = 2 + crng.Next(2);
+            for (int dy = -kr; dy <= kr; dy++)
+                for (int dz = -kr; dz <= kr; dz++)
+                    for (int dx = -kr; dx <= kr; dx++)
+                        if (dx * dx + dy * dy + dz * dz <= kr * kr) {
+                            int lx = kx + dx, lz = kz + dz, y = ky + dy;
+                            if (lx >= 0 && lx < CS && lz >= 0 && lz < CS && y > 0 && y < c.Surf[(lz << 4) | lx] - 1)
+                                SetChunkBlk(c, lx, y, lz, 0);
+                        }
+        }
+
+        // Structures
+        bool hasStruct = false;
+        if (cx == 0 && cz == 1) { StampCabin(c, 8, 5); hasStruct = true; }
+        else if (cx == -1 && cz == 0) { StampWell(c, 11, 11); hasStruct = true; }
+        else if (cx == 1 && cz == 1) { StampTower(c, 7, 7); hasStruct = true; }
+        else if (!(cx == 0 && cz == 0)) {
+            int sr = crng.Next(100);
+            if (sr < 7) { StampRuin(c, 8, 8, crng); hasStruct = true; }
+            else if (sr < 12) { StampCabin(c, 8, 8); hasStruct = true; }
+            else if (sr < 16) { StampTower(c, 8, 8); hasStruct = true; }
+            else if (sr < 20) { StampWell(c, 7, 7); hasStruct = true; }
+        }
+
+        // Trees (kept inside chunk bounds lx/lz 2..13)
+        int treeTries = hasStruct ? 1 : 4;
+        for (int t = 0; t < treeTries; t++) {
+            int tx = 2 + crng.Next(12), tz = 2 + crng.Next(12);
+            if (cx == 0 && cz == 0 && Math.Abs(tx - 4) <= 3 && Math.Abs(tz - 4) <= 3) continue;
+            if (hasStruct && Math.Abs(tx - 8) <= 5 && Math.Abs(tz - 8) <= 5) continue;
+            int sy = c.Surf[(tz << 4) | tx];
+            if (GetChunkBlk(c, tx, sy, tz) != 1) continue;
+            int th = 3 + crng.Next(3);
+            for (int i = 1; i <= th; i++) SetChunkBlk(c, tx, sy + i, tz, 5);
+            int top = sy + th;
+            for (int dy = 0; dy <= 2; dy++) {
+                int rad = (dy == 2) ? 1 : 2;
+                for (int dx = -rad; dx <= rad; dx++)
+                    for (int dz = -rad; dz <= rad; dz++) {
+                        if (dy == 0 && dx == 0 && dz == 0) continue;
+                        if (Math.Abs(dx) == 2 && Math.Abs(dz) == 2 && crng.Next(2) == 0) continue;
+                        if (GetChunkBlk(c, tx + dx, top + dy, tz + dz) == 0)
+                            SetChunkBlk(c, tx + dx, top + dy, tz + dz, 6);
+                    }
+            }
+        }
+
+        // Quick initial skylight for distant outer ring
+        for (int lz = 0; lz < CS; lz++)
+            for (int lx = 0; lx < CS; lx++) {
+                int s = 15;
+                for (int y = WY - 1; y >= 0; y--) {
+                    int idx = (y << 8) | (lz << 4) | lx;
+                    byte b = c.Blocks[idx];
+                    if (b == 0 || b == 15 || b == 18 || b == 20) c.Sun[idx] = (byte)s;
+                    else if (b == 6 || b == 8) { s = (s > 3) ? s - 3 : 0; c.Sun[idx] = (byte)s; }
+                    else s = 0;
+                    if (b == 15 || b == 24) c.Torch[idx] = 15;
+                }
+            }
+
+        // Spawn 1-2 peaceful animals in newly generated grass chunks
+        if (ents != null && ents.Count < 45 && crng.Next(100) < 55) {
+            int ax = 3 + crng.Next(10), az = 3 + crng.Next(10);
+            int ay = c.Surf[(az << 4) | ax];
+            if (GetChunkBlk(c, ax, ay, az) == 1 && GetChunkBlk(c, ax, ay + 1, az) == 0 && GetChunkBlk(c, ax, ay + 2, az) == 0) {
+                SpawnEnt(crng.Next(4), (cx << 4) + ax + 0.5f, ay + 1.01f, (cz << 4) + az + 0.5f);
+            }
+        }
+        return c;
+    }
+
+    static Chunk GetOrCreateChunk(int cx, int cz) {
+        long k = ChunkKey(cx, cz);
+        Chunk c;
+        if (!chunks.TryGetValue(k, out c)) {
+            c = GenerateChunk(cx, cz);
+            chunks[k] = c;
+        }
+        return c;
+    }
+
+    static void RefreshActiveWindow(bool force) {
+        int pcx = ((int)Math.Floor(px)) >> 4;
+        int pcz = ((int)Math.Floor(pz)) >> 4;
+        int origX = pcx - WIN_R, origZ = pcz - WIN_R;
+        if (!force && origX == winOriginCX && origZ == winOriginCZ) return;
+        winOriginCX = origX; winOriginCZ = origZ;
+        for (int dz = 0; dz < WIN_D; dz++)
+            for (int dx = 0; dx < WIN_D; dx++)
+                activeChunks[dz * WIN_D + dx] = GetOrCreateChunk(origX + dx, origZ + dz);
+        lightDirty = true;
+    }
+
+    static byte GetBlkFast(int x, int y, int z) {
+        if (y < 0) return 13;
+        if (y >= WY) return 0;
+        int dx = (x >> 4) - winOriginCX;
+        int dz = (z >> 4) - winOriginCZ;
+        if (dx < 0 || dx >= WIN_D || dz < 0 || dz >= WIN_D) return 0;
+        Chunk c = activeChunks[dz * WIN_D + dx];
+        return c.Blocks[(y << 8) | ((z & 15) << 4) | (x & 15)];
+    }
+    static byte GetSunFast(int x, int y, int z) {
+        if (y < 0) return 0;
+        if (y >= WY) return 15;
+        int dx = (x >> 4) - winOriginCX;
+        int dz = (z >> 4) - winOriginCZ;
+        if (dx < 0 || dx >= WIN_D || dz < 0 || dz >= WIN_D) return 15;
+        Chunk c = activeChunks[dz * WIN_D + dx];
+        return c.Sun[(y << 8) | ((z & 15) << 4) | (x & 15)];
+    }
+    static byte GetTorchFast(int x, int y, int z) {
+        if (y < 0 || y >= WY) return 0;
+        int dx = (x >> 4) - winOriginCX;
+        int dz = (z >> 4) - winOriginCZ;
+        if (dx < 0 || dx >= WIN_D || dz < 0 || dz >= WIN_D) return 0;
+        Chunk c = activeChunks[dz * WIN_D + dx];
+        return c.Torch[(y << 8) | ((z & 15) << 4) | (x & 15)];
+    }
+    static void SetBlk(int x, int y, int z, byte id) {
+        if (y < 0 || y >= WY) return;
+        Chunk c = GetOrCreateChunk(x >> 4, z >> 4);
+        c.Blocks[(y << 8) | ((z & 15) << 4) | (x & 15)] = id;
+        lightDirty = true;
+    }
+    static bool IsSolid(int x, int y, int z) {
+        byte b = GetBlkFast(x, y, z);
+        return b != 0 && b != 8 && b != 15 && b != 20;
+    }
+    static bool IsLightTransparent(byte b) {
+        return b == 0 || b == 8 || b == 15 || b == 18 || b == 6 || b == 20;
+    }
+
+    static void RebuildLighting() {
+        lightDirty = false;
+        const int LW = 5 * CS; // 80x32x80 centered 5x5 chunks
+        int baseX = (winOriginCX + 1) << 4;
+        int baseZ = (winOriginCZ + 1) << 4;
+        int maxQ = LW * WY * LW;
+        if (lightQ == null || lightQ.Length < maxQ) lightQ = new int[maxQ];
+
+        // Clear and top-down skylight
+        for (int cz = 1; cz <= 5; cz++) {
+            for (int cx = 1; cx <= 5; cx++) {
+                Chunk c = activeChunks[cz * WIN_D + cx];
+                Array.Clear(c.Sun, 0, c.Sun.Length);
+                Array.Clear(c.Torch, 0, c.Torch.Length);
+                for (int lz = 0; lz < CS; lz++) {
+                    for (int lx = 0; lx < CS; lx++) {
+                        int s = 15;
+                        for (int y = WY - 1; y >= 0; y--) {
+                            int idx = (y << 8) | (lz << 4) | lx;
+                            byte b = c.Blocks[idx];
+                            if (b == 0 || b == 15 || b == 18 || b == 20) c.Sun[idx] = (byte)s;
+                            else if (b == 6 || b == 8) { s = (s > 3) ? s - 3 : 0; c.Sun[idx] = (byte)s; }
+                            else s = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        int[] dx6 = { 1, -1, 0, 0, 0, 0 };
+        int[] dy6 = { 0, 0, 1, -1, 0, 0 };
+        int[] dz6 = { 0, 0, 0, 0, 1, -1 };
+
+        // Skylight bleed BFS
+        int qH = 0, qT = 0;
+        for (int y = 1; y < WY - 1; y++) {
+            for (int iz = 1; iz < LW - 1; iz++) {
+                int wz = baseZ + iz;
+                for (int ix = 1; ix < LW - 1; ix++) {
+                    int wx = baseX + ix;
+                    byte sl = GetSunFast(wx, y, wz);
+                    if (sl < 5) continue;
+                    if ((GetSunFast(wx - 1, y, wz) + 2 < sl && IsLightTransparent(GetBlkFast(wx - 1, y, wz))) ||
+                        (GetSunFast(wx + 1, y, wz) + 2 < sl && IsLightTransparent(GetBlkFast(wx + 1, y, wz))) ||
+                        (GetSunFast(wx, y, wz - 1) + 2 < sl && IsLightTransparent(GetBlkFast(wx, y, wz - 1))) ||
+                        (GetSunFast(wx, y, wz + 1) + 2 < sl && IsLightTransparent(GetBlkFast(wx, y, wz + 1)))) {
+                        if (qT < maxQ) lightQ[qT++] = (y * LW + iz) * LW + ix;
+                    }
+                }
+            }
+        }
+        while (qH < qT) {
+            int code = lightQ[qH++];
+            int ix = code % LW, t = code / LW, iz = t % LW, y = t / LW;
+            int wx = baseX + ix, wz = baseZ + iz;
+            int lv = GetSunFast(wx, y, wz) - 2;
+            if (lv <= 0) continue;
+            for (int d = 0; d < 6; d++) {
+                int nix = ix + dx6[d], ny = y + dy6[d], niz = iz + dz6[d];
+                if (nix < 0 || nix >= LW || ny < 0 || ny >= WY || niz < 0 || niz >= LW) continue;
+                int nwx = baseX + nix, nwz = baseZ + niz;
+                byte nb = GetBlkFast(nwx, ny, nwz);
+                if (!IsLightTransparent(nb)) continue;
+                int nlv = (nb == 6 || nb == 8) ? lv - 2 : lv;
+                int cdx = (nwx >> 4) - winOriginCX, cdz = (nwz >> 4) - winOriginCZ;
+                Chunk nc = activeChunks[cdz * WIN_D + cdx];
+                int nidx = (ny << 8) | ((nwz & 15) << 4) | (nwx & 15);
+                if (nlv > nc.Sun[nidx]) {
+                    nc.Sun[nidx] = (byte)nlv;
+                    if (qT < maxQ) lightQ[qT++] = (ny * LW + niz) * LW + nix;
+                }
+            }
+        }
+
+        // Torch & Lit Furnace point light BFS
+        qH = 0; qT = 0;
+        for (int cz = 1; cz <= 5; cz++) {
+            for (int cx = 1; cx <= 5; cx++) {
+                Chunk c = activeChunks[cz * WIN_D + cx];
+                for (int y = 0; y < WY; y++)
+                    for (int lz = 0; lz < CS; lz++)
+                        for (int lx = 0; lx < CS; lx++) {
+                            int idx = (y << 8) | (lz << 4) | lx;
+                            byte b = c.Blocks[idx];
+                            if (b == 15 || b == 24) {
+                                c.Torch[idx] = 15;
+                                int ix = ((cx - 1) << 4) + lx, iz = ((cz - 1) << 4) + lz;
+                                if (qT < maxQ) lightQ[qT++] = (y * LW + iz) * LW + ix;
+                            }
+                        }
+            }
+        }
+        while (qH < qT) {
+            int code = lightQ[qH++];
+            int ix = code % LW, t = code / LW, iz = t % LW, y = t / LW;
+            int wx = baseX + ix, wz = baseZ + iz;
+            int lv = GetTorchFast(wx, y, wz) - 2;
+            if (lv <= 0) continue;
+            for (int d = 0; d < 6; d++) {
+                int nix = ix + dx6[d], ny = y + dy6[d], niz = iz + dz6[d];
+                if (nix < 0 || nix >= LW || ny < 0 || ny >= WY || niz < 0 || niz >= LW) continue;
+                int nwx = baseX + nix, nwz = baseZ + niz;
+                if (!IsLightTransparent(GetBlkFast(nwx, ny, nwz))) continue;
+                int cdx = (nwx >> 4) - winOriginCX, cdz = (nwz >> 4) - winOriginCZ;
+                Chunk nc = activeChunks[cdz * WIN_D + cdx];
+                int nidx = (ny << 8) | ((nwz & 15) << 4) | (nwx & 15);
+                if (lv > nc.Torch[nidx]) {
+                    nc.Torch[nidx] = (byte)lv;
+                    if (qT < maxQ) lightQ[qT++] = (ny * LW + niz) * LW + nix;
+                }
+            }
+        }
+    }
+
+    static void InitDefs() {
+        items = new Dictionary<string, ItemDef>();
+        ItemDef[] list = new ItemDef[] {
+            new ItemDef("Hand",    "Hand",  "Tool",  0, 2, 1.0f, -1, 224, 174, 134),
+            new ItemDef("WPick",   "WPick", "Tool",  1, 3, 2.1f, -1, 182, 138,  82),
+            new ItemDef("SPick",   "SPick", "Tool",  2, 4, 3.2f, -1, 168, 172, 178),
+            new ItemDef("IPick",   "IPick", "Tool",  3, 5, 4.6f, -1, 232, 238, 246),
+            new ItemDef("Sword",   "Sword", "Sword", 2, 7, 1.4f, -1, 118, 232, 238),
+            new ItemDef("Wood",    "Wood",  "Block", 0, 1, 1.0f,  5, 116,  84,  48),
+            new ItemDef("Planks",  "Plnk",  "Block", 0, 1, 1.0f,  7, 188, 148,  88),
+            new ItemDef("Dirt",    "Dirt",  "Block", 0, 1, 1.0f,  2, 136,  96,  66),
+            new ItemDef("Cobble",  "Cobl",  "Block", 0, 1, 1.0f,  4, 140, 144, 148),
+            new ItemDef("Table",   "Tbl",   "Block", 0, 1, 1.0f, 14, 164, 116,  62),
+            new ItemDef("Torch",   "Trch",  "Block", 0, 1, 1.0f, 15, 255, 206,  68),
+            new ItemDef("TNT",     "TNT",   "Block", 0, 1, 1.0f, 22, 224,  54,  44),
+            new ItemDef("Door",    "Door",  "Block", 0, 1, 1.0f, 19, 168, 118,  66),
+            new ItemDef("Furnace", "Furn",  "Block", 0, 1, 1.0f, 23, 128, 132, 138),
+            new ItemDef("Chest",   "Chst",  "Block", 0, 1, 1.0f, 21, 182, 132,  58),
+            new ItemDef("Sand",    "Sand",  "Block", 0, 1, 1.0f,  9, 226, 210, 154),
+            new ItemDef("Wool",    "Wool",  "Block", 0, 1, 1.0f, 17, 238, 238, 234),
+            new ItemDef("Glass",   "Glas",  "Block", 0, 1, 1.0f, 18, 168, 236, 248),
+            new ItemDef("Leaves",  "Leaf",  "Block", 0, 1, 1.0f,  6,  62, 142,  48),
+            new ItemDef("DiaBlk",  "DiaB",  "Block", 0, 1, 1.0f, 16,  78, 230, 224)
+        };
+        for (int i = 0; i < list.Length; i++) items[list[i].Key] = list[i];
+
+        hbOrder = new string[] {
+            "Sword","WPick","SPick","IPick","Wood","Planks","Cobble","Dirt","Torch","TNT","Door","Table","Furnace","Chest","Wool","Glass","Sand","Leaves","DiaBlk"
+        };
+
+        recipes = new Recipe[] {
+            new Recipe("Planks x4",   "Planks", 4, false, "1 Wood",         new string[]{"Wood"},           new int[]{1}),
+            new Recipe("Stick x4",    "Stick",  4, false, "2 Planks",       new string[]{"Planks"},         new int[]{2}),
+            new Recipe("Craft Table", "Table",  1, false, "4 Planks",       new string[]{"Planks"},         new int[]{4}),
+            new Recipe("Torch x4",    "Torch",  4, false, "1 Coal+1 Stick", new string[]{"Coal","Stick"},   new int[]{1,1}),
+            new Recipe("Wood Pick",   "WPick",  1, true,  "3 Plnk+2 Stick", new string[]{"Planks","Stick"}, new int[]{3,2}),
+            new Recipe("Stone Pick",  "SPick",  1, true,  "3 Cobl+2 Stick", new string[]{"Cobble","Stick"}, new int[]{3,2}),
+            new Recipe("Iron Pick",   "IPick",  1, true,  "3 Iron+2 Stick", new string[]{"Iron","Stick"},   new int[]{3,2}),
+            new Recipe("Stone Sword", "Sword",  1, true,  "2 Cobl+1 Stick", new string[]{"Cobble","Stick"}, new int[]{2,1}),
+            new Recipe("TNT x2",      "TNT",    2, true,  "2 Coal+2 Sand",  new string[]{"Coal","Sand"},    new int[]{2,2})
+        };
+    }
+
+    static Entity SpawnEnt(int kind, float x, float y, float z) {
+        Entity e = new Entity();
+        e.Kind = kind; e.X = x; e.Y = y; e.Z = z;
+        e.Yaw = (float)(rng.NextDouble() * 6.28);
+        e.Alive = true; e.AITimer = (float)(rng.NextDouble() * 1.5);
+        switch (kind) {
+            case 0: e.HP = e.MaxHP = 6;  e.DropKey = "Food"; e.Radius = 0.36f; e.Height = 0.90f; break;
+            case 1: e.HP = e.MaxHP = 6;  e.DropKey = "Wool"; e.Radius = 0.36f; e.Height = 0.95f; break;
+            case 2: e.HP = e.MaxHP = 8;  e.DropKey = "Food"; e.Radius = 0.40f; e.Height = 1.05f; break;
+            case 3: e.HP = e.MaxHP = 4;  e.DropKey = "Food"; e.Radius = 0.25f; e.Height = 0.65f; break;
+            case 4: e.HP = e.MaxHP = 12; e.DropKey = "Iron"; e.Radius = 0.34f; e.Height = 1.78f; break;
+            case 5: e.HP = e.MaxHP = 10; e.DropKey = "Coal"; e.Radius = 0.32f; e.Height = 1.68f; break;
+            case 8: e.HP = e.MaxHP = 1;  e.Fuse = 2.2f;      e.Radius = 0.40f; e.Height = 0.90f; e.VY = 4.0f; break;
+        }
+        ents.Add(e);
+        return e;
+    }
+
+    static void SpawnDrop(string key, float x, float y, float z, byte r, byte g, byte b) {
+        if (string.IsNullOrEmpty(key)) return;
+        Entity e = new Entity();
+        e.Kind = 6; e.X = x; e.Y = y; e.Z = z;
+        e.VX = (float)(rng.NextDouble() - 0.5) * 3.5f;
+        e.VY = 4.4f;
+        e.VZ = (float)(rng.NextDouble() - 0.5) * 3.5f;
+        e.DropKey = key; e.R = r; e.G = g; e.B = b; e.Life = 24f; e.Alive = true;
+        e.Radius = 0.18f; e.Height = 0.35f;
+        ents.Add(e);
+    }
+
+    static void SpawnParticles(float x, float y, float z, byte r, byte g, byte b, int count, float spread) {
+        for (int i = 0; i < count; i++) {
+            Entity p = new Entity();
+            p.Kind = 7; p.X = x; p.Y = y; p.Z = z;
+            p.VX = (float)(rng.NextDouble() - 0.5) * spread;
+            p.VY = 1.6f + (float)rng.NextDouble() * (spread * 0.65f);
+            p.VZ = (float)(rng.NextDouble() - 0.5) * spread;
+            int jit = rng.Next(-22, 23);
+            p.R = ClampB(r + jit); p.G = ClampB(g + jit); p.B = ClampB(b + jit);
+            p.Life = 0.25f + (float)rng.NextDouble() * 0.35f; p.Alive = true;
+            ents.Add(p);
+        }
+    }
+
+    static void ExplodeAt(float ex, float ey, float ez, float radius, string reason) {
+        int bx = (int)Math.Floor(ex), by = (int)Math.Floor(ey), bz = (int)Math.Floor(ez);
+        int ir = (int)Math.Ceiling(radius);
+        float r2 = radius * radius;
+        for (int dy = -ir; dy <= ir; dy++)
+            for (int dz = -ir; dz <= ir; dz++)
+                for (int dx = -ir; dx <= ir; dx++) {
+                    if (dx * dx + dy * dy + dz * dz > r2) continue;
+                    int x = bx + dx, y = by + dy, z = bz + dz;
+                    byte b = GetBlkFast(x, y, z);
+                    if (b == 0 || b == 13 || b == 8) continue;
+                    SetBlk(x, y, z, 0);
+                    if (b == 22) SpawnEnt(8, x + 0.5f, y + 0.1f, z + 0.5f).Fuse = 0.45f; // Chain TNT
+                    else if (rng.Next(100) < 35 && !string.IsNullOrEmpty(BDrop[b]))
+                        SpawnDrop(BDrop[b], x + 0.5f, y + 0.5f, z + 0.5f, 180, 180, 180);
+                }
+        SpawnParticles(ex, ey + 0.6f, ez, 255, 210, 76, 22, 11.0f);
+        SpawnParticles(ex, ey + 0.6f, ez, 220, 96, 42, 14, 8.5f);
+        float ddx = px - ex, ddy = py - ey, ddz = pz - ez;
+        float pd = (float)Math.Sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
+        if (pd < radius + 1.8f && hurtCd <= 0f) {
+            hp = Math.Max(0, hp - 3); hurtCd = 0.9f;
+        }
+        msg = reason;
+    }
+
+    static void NewWorld() {
+        seed = new Random().Next(100000, 999999);
+        rng = new Random(seed);
+        chunks = new Dictionary<long, Chunk>();
+        lootedChests = new HashSet<long>();
+        activeChunks = new Chunk[WIN_D * WIN_D];
+        ents = new List<Entity>();
+        winOriginCX = int.MinValue; winOriginCZ = int.MinValue;
+
+        px = 4.5f; pz = 4.5f;
+        RefreshActiveWindow(true);
+        py = SampleHeight(4, 4) + 1.05f;
+        vx = vy = vz = 0f;
+        yaw = 0.18f; pitch = -0.04f;
+        coyoteTime = 0f; jumpBuf = 0f;
+        hp = maxHp = 10; hurtCd = 0f; hitCd = 0f;
+        walkPhase = 0f; handAnim = 0f;
+        dayClock = 0.18f; // Morning
+        mineX = mineY = mineZ = -1; mineProgress = 0f; isMining = false;
+        craftOpen = false; selKey = "Hand"; hbPage = 0;
+        inv = new Dictionary<string, int>();
+        inv["Torch"] = 8;
+        inv["TNT"] = 2;
+
+        // Friendly animals around village
+        int[] ax = { 2, 8, 0, 11, -3, 7, 13, 3, 9, -1 };
+        int[] az = { 10, 11, 14, 13, 8, 16, 12, 9, 14, 15 };
+        int[] ak = { 0, 1, 2, 3, 0, 1, 2, 3, 1, 0 };
+        for (int i = 0; i < ax.Length; i++) {
+            int sy = SampleHeight(ax[i], az[i]) + 1;
+            if (!IsSolid(ax[i], sy, az[i])) SpawnEnt(ak[i], ax[i] + 0.5f, sy + 0.01f, az[i] + 0.5f);
+        }
+
+        RebuildLighting();
+        msg = "Infinite World #" + seed + " | E:Interact/Place  F:HoldMine  T:Time  X:RT";
+    }
+
+    static bool HasTableNear() {
+        if (GetInv("Table") > 0) return true;
+        int bx = (int)Math.Floor(px), by = (int)Math.Floor(py), bz = (int)Math.Floor(pz);
+        for (int dy = -4; dy <= 4; dy++)
+            for (int dz = -6; dz <= 6; dz++)
+                for (int dx = -6; dx <= 6; dx++)
+                    if (GetBlkFast(bx + dx, by + dy, bz + dz) == 14) return true;
+        return false;
+    }
+
+    static bool CanCraft(Recipe r) {
+        if (r.NeedTable && !HasTableNear()) return false;
+        for (int i = 0; i < r.CostKeys.Length; i++)
+            if (GetInv(r.CostKeys[i]) < r.CostVals[i]) return false;
+        return true;
+    }
+
+    static void DoCraft(int idx) {
+        if (idx < 0 || idx >= recipes.Length) return;
+        Recipe r = recipes[idx];
+        if (r.NeedTable && !HasTableNear()) { msg = "Need Craft Table (in bag or Cabin)!"; return; }
+        for (int i = 0; i < r.CostKeys.Length; i++)
+            if (GetInv(r.CostKeys[i]) < r.CostVals[i]) { msg = "Missing " + r.CostKeys[i] + "!"; return; }
+        for (int i = 0; i < r.CostKeys.Length; i++) AddInv(r.CostKeys[i], -r.CostVals[i]);
+        AddInv(r.OutKey, r.Qty);
+        if (items.ContainsKey(r.OutKey) && (items[r.OutKey].Type == "Tool" || items[r.OutKey].Type == "Sword"))
+            selKey = r.OutKey;
+        handAnim = 1.0f;
+        msg = "Crafted " + r.Name + "!";
+    }
+
+    static List<string> GetHotbar() {
+        List<string> list = new List<string>();
+        list.Add("Hand");
+        for (int i = 0; i < hbOrder.Length; i++)
+            if (GetInv(hbOrder[i]) > 0) list.Add(hbOrder[i]);
+        return list;
+    }
+
+    static void GetTimeEnv(out float dayFac, out float sunX, out float sunY, out float sunZ,
+        out byte skyTR, out byte skyTG, out byte skyTB,
+        out byte skyHR, out byte skyHG, out byte skyHB,
+        out float sunLR, out float sunLG, out float sunLB, out bool isNight, out string phaseName)
+    {
+        float phase = dayClock;
+        if (timeMode == 1) phase = 0.25f;      // High Noon
+        else if (timeMode == 2) phase = 0.49f; // Golden Sunset
+        else if (timeMode == 3) phase = 0.75f; // Midnight
+
+        double ang = phase * Math.PI * 2.0; // 0=Dawn, 0.25=Noon, 0.5=Sunset, 0.75=Midnight
+        float sy = (float)Math.Sin(ang);
+        float sx = (float)Math.Cos(ang) * 0.88f;
+        float sz = 0.44f;
+        float invL = 1f / (float)Math.Sqrt(sx * sx + sy * sy + sz * sz);
+        sx *= invL; sy *= invL; sz *= invL;
+
+        isNight = (sy < -0.05f);
+        if (isNight) { sunX = -sx; sunY = -sy; sunZ = sz; } // Moon opposite sun
+        else { sunX = sx; sunY = sy; sunZ = sz; }
+
+        float dayT = ClampF((sy + 0.12f) / 0.42f, 0f, 1f);
+        float duskT = ClampF(1f - Math.Abs(sy) / 0.24f, 0f, 1f);
+        dayFac = 0.18f + 0.82f * dayT;
+
+        if (sy > 0.20f) phaseName = "Day";
+        else if (sy > -0.06f) phaseName = (phase < 0.5f) ? "Dawn" : "Sunset";
+        else phaseName = "Night";
+
+        // Smooth sky interpolation
+        float tr = 8f + (38f - 8f) * dayT + 26f * duskT;
+        float tg = 14f + (116f - 14f) * dayT + 14f * duskT;
+        float tb = 34f + (224f - 34f) * dayT + 18f * duskT;
+
+        float hr = 22f + (152f - 22f) * dayT + 115f * duskT;
+        float hg = 34f + (214f - 34f) * dayT + 38f * duskT;
+        float hb = 68f + (248f - 68f) * dayT - 40f * duskT;
+
+        skyTR = ClampB(tr); skyTG = ClampB(tg); skyTB = ClampB(tb);
+        skyHR = ClampB(hr); skyHG = ClampB(hg); skyHB = ClampB(hb);
+
+        sunLR = 0.58f + 0.44f * dayT + 0.22f * duskT;
+        sunLG = 0.72f + 0.28f * dayT - 0.08f * duskT;
+        sunLB = 1.06f - 0.10f * dayT - 0.32f * duskT;
+    }
+
+    static void SampleBlockTex(byte id, int axis, int ny, float u, float v, float animT,
+        out float r, out float g, out float b, out byte ach)
+    {
+        int tx = (int)(u * 8f) & 7;
+        int ty = (int)(v * 8f) & 7;
+        int h = ((tx * 37 + ty * 73 + id * 19) ^ (tx * 13 - ty * 29)) & 15;
+        float n = (h - 7.5f) * 2.2f;
+        r = 140; g = 140; b = 140; ach = (byte)'#';
+
+        switch (id) {
+            case 1:
+                if (axis == 1 && ny > 0) {
+                    r = 84 + n * 1.4f; g = 176 + n * 1.8f; b = 56 + n * 0.9f;
+                    ach = ((tx + ty) & 1) == 0 ? (byte)'"' : (byte)'\'';
+                } else if (axis != 1 && (v > 0.76f || (v > 0.64f && ((tx * 5 + 3) & 3) == 0))) {
+                    r = 76 + n; g = 166 + n * 1.5f; b = 52 + n; ach = (byte)'"';
+                } else {
+                    r = 136 + n * 1.4f; g = 96 + n * 1.1f; b = 66 + n * 0.9f; ach = (byte)':';
+                }
+                break;
+            case 2:
+                r = 136 + n * 1.5f; g = 96 + n * 1.1f; b = 66 + n * 0.9f;
+                if (h == 0) { r -= 26; g -= 20; b -= 14; }
+                ach = (byte)':';
+                break;
+            case 3:
+                float sv = 132 + n * 1.2f + ((ty == 3 || ty == 7) ? -8 : 0);
+                r = sv; g = sv + 2; b = sv + 6; ach = (h < 5) ? (byte)'#' : (byte)'.';
+                break;
+            case 4:
+                bool mortar = (ty == 0 || ty == 4 || (tx == 0 && ty < 4) || (tx == 4 && ty >= 4));
+                float cv = mortar ? 86f : (144f + n * 1.6f);
+                r = cv; g = cv + 2; b = cv + 5; ach = mortar ? (byte)'+' : (byte)'%';
+                break;
+            case 5:
+                if (axis == 1) {
+                    int dist = Math.Max(Math.Abs(tx - 3), Math.Abs(ty - 3));
+                    if (dist >= 3) { r = 96; g = 68; b = 38; ach = (byte)'#'; }
+                    else if ((dist & 1) == 0) { r = 186 + n; g = 152 + n; b = 98 + n; ach = (byte)'o'; }
+                    else { r = 156 + n; g = 122 + n; b = 74 + n; ach = (byte)'O'; }
+                } else {
+                    bool dark = ((tx & 1) == 0) ^ (h < 4);
+                    r = (dark ? 92 : 118) + n; g = (dark ? 64 : 86) + n; b = (dark ? 36 : 50) + n;
+                    ach = (byte)'|';
+                }
+                break;
+            case 6:
+                bool hi = (h > 10);
+                r = (hi ? 78 : 44) + n; g = (hi ? 168 : 116) + n * 1.5f; b = (hi ? 52 : 34) + n;
+                ach = hi ? (byte)'&' : (byte)'%';
+                break;
+            case 7:
+                bool seam = (ty == 0 || ty == 4 || (tx == 0 && ty < 4) || (tx == 5 && ty >= 4));
+                float pv = seam ? -34f : (n * 0.9f);
+                r = 188 + pv; g = 148 + pv * 0.85f; b = 88 + pv * 0.65f;
+                ach = seam ? (byte)'-' : (byte)'=';
+                break;
+            case 8:
+                float wave = (float)Math.Sin((u * 6.28f + animT * 2.8f) + Math.Cos(v * 6.28f - animT * 2.1f));
+                r = 28 + wave * 12f; g = 104 + wave * 18f; b = 196 + wave * 16f;
+                ach = (wave > 0.72f) ? (byte)'~' : (byte)'-';
+                break;
+            case 9:
+                r = 224 + n * 1.1f; g = 208 + n * 1.1f; b = 152 + n * 0.9f; ach = (byte)'.';
+                break;
+            case 10: case 11: case 12:
+                bool vein = ((tx == 2 || tx == 3) && (ty == 2 || ty == 3)) ||
+                            ((tx == 5 || tx == 6) && (ty == 4 || ty == 5)) || (tx == 3 && ty == 6);
+                if (vein) {
+                    if (id == 10) { r = 34; g = 36; b = 40; ach = (byte)'o'; }
+                    else if (id == 11) { r = 216; g = 176; b = 144; ach = (byte)'+'; }
+                    else { r = 74; g = 238; b = 234; ach = (byte)'*'; }
+                } else {
+                    float ov = 132 + n * 1.2f; r = ov; g = ov + 2; b = ov + 6; ach = (byte)'#';
+                }
+                break;
+            case 13:
+                float bv = (h > 8) ? 84f : 36f;
+                r = bv; g = bv; b = bv + 4; ach = (byte)'X';
+                break;
+            case 14:
+                if (axis == 1 && ny > 0) {
+                    bool grid = (tx == 0 || tx == 7 || ty == 0 || ty == 7 || tx == 3 || ty == 3);
+                    r = grid ? 96 : 194; g = grid ? 66 : 148; b = grid ? 36 : 86; ach = (byte)'+';
+                } else {
+                    bool topTrim = (ty >= 6);
+                    r = topTrim ? 114 : 176; g = topTrim ? 76 : 132; b = topTrim ? 42 : 76; ach = (byte)'T';
+                }
+                break;
+            case 16:
+                bool rim = (tx == 0 || tx == 7 || ty == 0 || ty == 7);
+                bool shine = (tx + ty == 5 || tx + ty == 6);
+                r = rim ? 48 : (shine ? 164 : 78); g = rim ? 186 : (shine ? 252 : 228); b = rim ? 184 : (shine ? 250 : 222);
+                ach = (byte)'#';
+                break;
+            case 17:
+                r = 236 + n * 0.7f; g = 236 + n * 0.7f; b = 232 + n * 0.7f; ach = (byte)'@';
+                break;
+            case 18:
+                r = 192; g = 240; b = 252; ach = (byte)'+';
+                break;
+            case 19: case 20: // Oak Door
+                bool dFrame = (tx == 0 || tx == 7 || ty == 0 || ty == 7);
+                bool dKnob = (tx == 6 && ty == 3);
+                bool dHole = (ty >= 5 && ty <= 6 && (tx == 2 || tx == 5));
+                if (dKnob) { r = 230; g = 210; b = 96; ach = (byte)'o'; }
+                else if (dHole) { r = 60; g = 46; b = 30; ach = (byte)' '; }
+                else { r = (dFrame ? 116 : 168) + n; g = (dFrame ? 78 : 118) + n; b = (dFrame ? 42 : 64) + n; ach = (byte)'|'; }
+                break;
+            case 21: // Chest
+                bool cBand = (ty == 4 || tx == 0 || tx == 7 || ty == 0 || ty == 7);
+                bool cLatch = (tx >= 3 && tx <= 4 && ty >= 3 && ty <= 5);
+                if (cLatch) { r = 238; g = 216; b = 88; ach = (byte)'='; }
+                else if (cBand) { r = 74; g = 52; b = 30; ach = (byte)'+'; }
+                else { r = 186 + n; g = 132 + n; b = 56 + n; ach = (byte)'#'; }
+                break;
+            case 22: // TNT
+                if (axis == 1) { r = 214 + n; g = 62 + n; b = 46 + n; ach = (byte)'*'; }
+                else if (ty >= 3 && ty <= 4) {
+                    bool txt = ((tx & 1) == 0);
+                    r = txt ? 36 : 238; g = txt ? 36 : 238; b = txt ? 36 : 238; ach = (byte)'T';
+                } else { r = 216 + n; g = 48 + n; b = 38 + n; ach = (byte)'#'; }
+                break;
+            case 23: case 24: // Furnace
+                bool mouth = (axis != 1 && tx >= 2 && tx <= 5 && ty >= 1 && ty <= 4);
+                if (mouth) {
+                    if (id == 24) { r = 255; g = (ty <= 2 ? 226 : 134); b = 42; ach = (byte)'*'; }
+                    else { r = 34; g = 36; b = 40; ach = (byte)' '; }
+                } else {
+                    float fv = (ty == 0 || ty == 7 || tx == 0 || tx == 7) ? 92f : (134f + n);
+                    r = fv; g = fv + 2; b = fv + 5; ach = (byte)'#';
+                }
+                break;
+        }
+    }
+
+    static bool HitSubBox(float ox, float oy, float oz, float rdx, float rdy, float rdz,
+        float minX, float maxX, float minY, float maxY, float minZ, float maxZ, float maxT,
+        out float tHit, out float u, out float v, out int axis)
+    {
+        tHit = 0f; u = 0.5f; v = 0.5f; axis = 0;
+        float tmin = 0.01f, tmax = maxT;
+        int hitAx = 0;
+
+        if (Math.Abs(rdx) < 1e-6f) { if (ox < minX || ox > maxX) return false; }
+        else {
+            float t1 = (minX - ox) / rdx, t2 = (maxX - ox) / rdx;
+            if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tmin) { tmin = t1; hitAx = 0; }
+            if (t2 < tmax) tmax = t2;
+            if (tmin > tmax) return false;
+        }
+        if (Math.Abs(rdy) < 1e-6f) { if (oy < minY || oy > maxY) return false; }
+        else {
+            float t1 = (minY - oy) / rdy, t2 = (maxY - oy) / rdy;
+            if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tmin) { tmin = t1; hitAx = 1; }
+            if (t2 < tmax) tmax = t2;
+            if (tmin > tmax) return false;
+        }
+        if (Math.Abs(rdz) < 1e-6f) { if (oz < minZ || oz > maxZ) return false; }
+        else {
+            float t1 = (minZ - oz) / rdz, t2 = (maxZ - oz) / rdz;
+            if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tmin) { tmin = t1; hitAx = 2; }
+            if (t2 < tmax) tmax = t2;
+            if (tmin > tmax) return false;
+        }
+        tHit = tmin; axis = hitAx;
+        float hx = ox + rdx * tmin, hy = oy + rdy * tmin, hz = oz + rdz * tmin;
+        if (hitAx == 0) { u = (hz - minZ) / Math.Max(0.01f, maxZ - minZ); v = (hy - minY) / Math.Max(0.01f, maxY - minY); }
+        else if (hitAx == 1) { u = (hx - minX) / Math.Max(0.01f, maxX - minX); v = (hz - minZ) / Math.Max(0.01f, maxZ - minZ); }
+        else { u = (hx - minX) / Math.Max(0.01f, maxX - minX); v = (hy - minY) / Math.Max(0.01f, maxY - minY); }
+        u = ClampF(u, 0f, 0.999f); v = ClampF(v, 0f, 0.999f);
+        return true;
+    }
+
+    // Ray-traced shadow check toward sun
+    static float TraceSunShadow(float ox, float oy, float oz, float sdx, float sdy, float sdz) {
+        int mx = (int)Math.Floor(ox), my = (int)Math.Floor(oy), mz = (int)Math.Floor(oz);
+        float ddx = Math.Abs(sdx) < 1e-6f ? 1e30f : Math.Abs(1f / sdx);
+        float ddy = Math.Abs(sdy) < 1e-6f ? 1e30f : Math.Abs(1f / sdy);
+        float ddz = Math.Abs(sdz) < 1e-6f ? 1e30f : Math.Abs(1f / sdz);
+        int stX = sdx < 0 ? -1 : 1, stY = sdy < 0 ? -1 : 1, stZ = sdz < 0 ? -1 : 1;
+        float tX = sdx < 0 ? (ox - mx) * ddx : (mx + 1f - ox) * ddx;
+        float tY = sdy < 0 ? (oy - my) * ddy : (my + 1f - oy) * ddy;
+        float tZ = sdz < 0 ? (oz - mz) * ddz : (mz + 1f - oz) * ddz;
+
+        float shade = 1.0f;
+        for (int s = 0; s < 16; s++) {
+            if (tX < tY && tX < tZ) { tX += ddx; mx += stX; }
+            else if (tY < tZ)       { tY += ddy; my += stY; }
+            else                    { tZ += ddz; mz += stZ; }
+            if (my >= WY) break;
+            if (my < 0) return 0.44f;
+            byte b = GetBlkFast(mx, my, mz);
+            if (b == 0 || b == 8 || b == 15 || b == 18 || b == 20) continue;
+            if (b == 6) { shade *= 0.72f; if (shade < 0.48f) return 0.48f; }
+            else return 0.44f;
+        }
+        return shade;
+    }
+
+    // Ray-traced water reflection
+    static void TraceWaterReflection(float ox, float oy, float oz, float rdx, float rdy, float rdz,
+        float dayFac, float sunX, float sunY, float sunZ, float sunLR, float sunLG, float sunLB,
+        byte skyTR, byte skyTG, byte skyTB, byte skyHR, byte skyHG, byte skyHB, bool isNight, float animT,
+        out float rr, out float rg, out float rb)
+    {
+        int mx = (int)Math.Floor(ox), my = (int)Math.Floor(oy), mz = (int)Math.Floor(oz);
+        float ddx = Math.Abs(rdx) < 1e-6f ? 1e30f : Math.Abs(1f / rdx);
+        float ddy = Math.Abs(rdy) < 1e-6f ? 1e30f : Math.Abs(1f / rdy);
+        float ddz = Math.Abs(rdz) < 1e-6f ? 1e30f : Math.Abs(1f / rdz);
+        int stX = rdx < 0 ? -1 : 1, stY = rdy < 0 ? -1 : 1, stZ = rdz < 0 ? -1 : 1;
+        float tX = rdx < 0 ? (ox - mx) * ddx : (mx + 1f - ox) * ddx;
+        float tY = rdy < 0 ? (oy - my) * ddy : (my + 1f - oy) * ddy;
+        float tZ = rdz < 0 ? (oz - mz) * ddz : (mz + 1f - oz) * ddz;
+
+        for (int s = 0; s < 16; s++) {
+            int ax;
+            if (tX < tY && tX < tZ) { tX += ddx; mx += stX; ax = 0; }
+            else if (tY < tZ)       { tY += ddy; my += stY; ax = 1; }
+            else                    { tZ += ddz; mz += stZ; ax = 2; }
+            if (my >= WY || my < 0) break;
+            byte b = GetBlkFast(mx, my, mz);
+            if (b == 0 || b == 8 || b == 15) continue;
+            byte dummy;
+            SampleBlockTex(b, ax, 1, 0.5f, 0.5f, animT, out rr, out rg, out rb, out dummy);
+            float lit = 0.20f + 0.80f * dayFac;
+            rr *= lit * sunLR; rg *= lit * sunLG; rb *= lit * sunLB;
+            return;
+        }
+        float grad = ClampF(rdy * 1.85f, 0f, 1f);
+        rr = skyHR + (skyTR - skyHR) * grad;
+        rg = skyHG + (skyTG - skyHG) * grad;
+        rb = skyHB + (skyTB - skyHB) * grad;
+        float sd = rdx * sunX + rdy * sunY + rdz * sunZ;
+        if (sd > 0.975f) {
+            float sp = (sd - 0.975f) / 0.025f;
+            rr += (255f - rr) * sp; rg += ((isNight ? 245f : 235f) - rg) * sp; rb += ((isNight ? 255f : 185f) - rb) * sp;
+        }
+    }
+
+    static void UpdateCrosshairTarget() {
+        float camX = px, camY = py + 1.54f, camZ = pz;
+        float cosY = (float)Math.Cos(yaw), sinY = (float)Math.Sin(yaw);
+        float cosP = (float)Math.Cos(pitch), sinP = (float)Math.Sin(pitch);
+        float rdx = cosP * sinY, rdy = sinP, rdz = cosP * cosY;
+
+        hasAimBlk = false; aimBDist = 5.6f;
+        int mx = (int)Math.Floor(camX), my = (int)Math.Floor(camY), mz = (int)Math.Floor(camZ);
+        float ddx = Math.Abs(rdx) < 1e-6f ? 1e30f : Math.Abs(1f / rdx);
+        float ddy = Math.Abs(rdy) < 1e-6f ? 1e30f : Math.Abs(1f / rdy);
+        float ddz = Math.Abs(rdz) < 1e-6f ? 1e30f : Math.Abs(1f / rdz);
+        int sx = rdx < 0 ? -1 : 1, sy = rdy < 0 ? -1 : 1, sz = rdz < 0 ? -1 : 1;
+        float sdx = rdx < 0 ? (camX - mx) * ddx : (mx + 1f - camX) * ddx;
+        float sdy = rdy < 0 ? (camY - my) * ddy : (my + 1f - camY) * ddy;
+        float sdz = rdz < 0 ? (camZ - mz) * ddz : (mz + 1f - camZ) * ddz;
+
+        for (int i = 0; i < 16; i++) {
+            int pmx = mx, pmy = my, pmz = mz;
+            float dist;
+            if (sdx < sdy && sdx < sdz) { dist = sdx; sdx += ddx; mx += sx; }
+            else if (sdy < sdz)         { dist = sdy; sdy += ddy; my += sy; }
+            else                        { dist = sdz; sdz += ddz; mz += sz; }
+            if (dist > 5.6f) break;
+            byte b = GetBlkFast(mx, my, mz);
+            if (b != 0 && b != 8) {
+                hasAimBlk = true; aimBX = mx; aimBY = my; aimBZ = mz;
+                placeBX = pmx; placeBY = pmy; placeBZ = pmz;
+                aimBDist = dist;
+                aimHitX = camX + rdx * dist; aimHitY = camY + rdy * dist; aimHitZ = camZ + rdz * dist;
+                break;
+            }
+        }
+
+        aimEnt = null;
+        float bestD = aimBDist;
+        for (int i = 0; i < ents.Count; i++) {
+            Entity e = ents[i];
+            if (!e.Alive || e.Kind >= 6) continue;
+            float dx = e.X - camX, dy = (e.Y + e.Height * 0.55f) - camY, dz = e.Z - camZ;
+            float d = (float)Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            if (d < 0.3f || d > 5.0f || d >= bestD) continue;
+            float dot = (dx * rdx + dy * rdy + dz * rdz) / d;
+            if (dot > 0.93f) { bestD = d; aimEnt = e; }
+        }
+    }
+
+    static string EntName(int k) {
+        switch (k) {
+            case 0: return "Pig"; case 1: return "Sheep"; case 2: return "Cow";
+            case 3: return "Chicken"; case 4: return "Zombie"; case 5: return "Creeper";
+            case 8: return "PrimedTNT";
+            default: return "Item";
+        }
+    }
+
+    static void AttackEntity(Entity e) {
+        handAnim = 1.0f;
+        hitCd = 0.28f;
+        ItemDef it = items[selKey];
+        int dmg = it.Power;
+        e.HP -= dmg;
+        e.HitFlash = 0.24f;
+        float dx = e.X - px, dz = e.Z - pz;
+        float dl = (float)Math.Sqrt(dx * dx + dz * dz) + 0.001f;
+        e.VX = (dx / dl) * 6.0f;
+        e.VY = 4.6f;
+        e.VZ = (dz / dl) * 6.0f;
+        SpawnParticles(e.X, e.Y + e.Height * 0.6f, e.Z, 232, 58, 52, 6, 5.5f);
+        if (e.HP <= 0) {
+            e.Alive = false;
+            byte dr = 235, dg = 235, db = 235;
+            if (e.DropKey == "Food") { dr = 224; dg = 112; db = 104; }
+            else if (e.DropKey == "Iron") { dr = 224; dg = 186; db = 154; }
+            else if (e.DropKey == "Coal") { dr = 54; dg = 54; db = 60; }
+            SpawnDrop(e.DropKey, e.X, e.Y + 0.5f, e.Z, dr, dg, db);
+            msg = "Defeated " + EntName(e.Kind) + "! Dropped " + e.DropKey + ".";
+        } else {
+            msg = "Hit " + EntName(e.Kind) + " (-" + dmg + " HP, " + e.HP + "/" + e.MaxHP + ")";
+        }
+    }
+
+    static void UpdateMining(bool holdingMine, float dt) {
+        UpdateCrosshairTarget();
+        if (holdingMine && aimEnt != null) {
+            isMining = false; mineProgress = 0f; mineX = mineY = mineZ = -1;
+            if (hitCd <= 0f) AttackEntity(aimEnt);
+            return;
+        }
+        if (!holdingMine || !hasAimBlk) {
+            isMining = false;
+            if (mineProgress > 0f) {
+                mineDecayTimer += dt;
+                if (mineDecayTimer > 0.25f) { mineProgress = 0f; mineX = mineY = mineZ = -1; }
+            }
+            return;
+        }
+        byte bid = GetBlkFast(aimBX, aimBY, aimBZ);
+        if (bid == 13 || bid == 0 || bid == 8) {
+            isMining = false; mineProgress = 0f;
+            if (bid == 13) msg = "Bedrock cannot be broken!";
+            return;
+        }
+        ItemDef sel = items[selKey];
+        int tier = (sel.Type == "Tool") ? sel.Tier : 0;
+        if (tier < BTier[bid]) {
+            isMining = false; mineProgress = 0f;
+            string[] req = { "Hand", "Wood Pick", "Stone Pick", "Iron Pick" };
+            msg = "Need " + req[BTier[bid]] + " for " + BName[bid] + "!";
+            return;
+        }
+
+        if (aimBX != mineX || aimBY != mineY || aimBZ != mineZ) {
+            mineX = aimBX; mineY = aimBY; mineZ = aimBZ;
+            mineProgress = 0f; mineChipTimer = 0f;
+        }
+
+        isMining = true;
+        mineDecayTimer = 0f;
+        mineSwingPhase += dt * 13.5f;
+
+        float spd = (sel.Type == "Tool" || sel.Type == "Sword") ? sel.Speed : 1.0f;
+        float breakDur = Math.Max(0.18f, BTime[bid] / spd);
+        mineProgress += dt / breakDur;
+
+        float pr, pg, pb; byte pa;
+        SampleBlockTex(bid, 0, 0, 0.5f, 0.5f, gameTime, out pr, out pg, out pb, out pa);
+
+        mineChipTimer -= dt;
+        if (mineChipTimer <= 0f) {
+            mineChipTimer = 0.10f;
+            SpawnParticles(aimHitX, aimHitY, aimHitZ, ClampB(pr), ClampB(pg), ClampB(pb), 3, 4.5f);
+        }
+
+        if (mineProgress >= 1.0f) {
+            SetBlk(aimBX, aimBY, aimBZ, 0);
+            // Shatter burst effect
+            SpawnParticles(aimBX + 0.5f, aimBY + 0.5f, aimBZ + 0.5f, ClampB(pr), ClampB(pg), ClampB(pb), 16, 7.5f);
+            string drop = BDrop[bid];
+            if (!string.IsNullOrEmpty(drop)) {
+                byte dr = ClampB(pr), dg = ClampB(pg), db = ClampB(pb);
+                if (bid == 12) { dr = 74; dg = 238; db = 234; }
+                else if (bid == 11) { dr = 224; dg = 182; db = 148; }
+                else if (bid == 10) { dr = 56; dg = 58; db = 64; }
+                SpawnDrop(drop, aimBX + 0.5f, aimBY + 0.5f, aimBZ + 0.5f, dr, dg, db);
+            }
+            mineProgress = 0f; mineX = mineY = mineZ = -1; isMining = false;
+            handAnim = 0.6f;
+            msg = "Broke " + BName[bid] + "!";
+        }
+    }
+
+    static bool TryInteractBlock() {
+        UpdateCrosshairTarget();
+        if (!hasAimBlk) return false;
+        byte b = GetBlkFast(aimBX, aimBY, aimBZ);
+        if (b == 14) { // Crafting Table
+            craftOpen = true;
+            msg = "Opened Crafting Table!";
+            return true;
+        }
+        if (b == 19 || b == 20) { // Door toggle (toggle stacked 2-high door together)
+            byte nb = (b == 19) ? (byte)20 : (byte)19;
+            SetBlk(aimBX, aimBY, aimBZ, nb);
+            if (GetBlkFast(aimBX, aimBY + 1, aimBZ) == b) SetBlk(aimBX, aimBY + 1, aimBZ, nb);
+            if (GetBlkFast(aimBX, aimBY - 1, aimBZ) == b) SetBlk(aimBX, aimBY - 1, aimBZ, nb);
+            handAnim = 0.7f;
+            msg = (nb == 20) ? "Opened Door!" : "Closed Door!";
+            return true;
+        }
+        if (b == 21) { // Chest loot
+            long ck = BlockKey(aimBX, aimBY, aimBZ);
+            handAnim = 0.8f;
+            if (lootedChests.Contains(ck)) {
+                msg = "Chest is empty.";
+            } else {
+                lootedChests.Add(ck);
+                int r1 = 2 + rng.Next(3), r2 = 2 + rng.Next(3);
+                AddInv("Iron", r1); AddInv("Coal", r2); AddInv("Food", 2);
+                string bonus = "";
+                if (rng.Next(100) < 45) { AddInv("Diamond", 1); bonus = " +1 Diamond!"; }
+                else { AddInv("TNT", 1); bonus = " +1 TNT!"; }
+                SpawnParticles(aimBX + 0.5f, aimBY + 0.9f, aimBZ + 0.5f, 255, 224, 82, 12, 5.5f);
+                msg = "Chest Loot: +" + r1 + " Iron, +" + r2 + " Coal, +2 Food" + bonus;
+            }
+            return true;
+        }
+        if (b == 22) { // Ignite TNT
+            SetBlk(aimBX, aimBY, aimBZ, 0);
+            SpawnEnt(8, aimBX + 0.5f, aimBY + 0.05f, aimBZ + 0.5f);
+            SpawnParticles(aimBX + 0.5f, aimBY + 0.8f, aimBZ + 0.5f, 255, 200, 72, 8, 4.5f);
+            handAnim = 0.8f;
+            msg = "TNT Ignited! Stand back!";
+            return true;
+        }
+        if (b == 23 || b == 24) { // Furnace smelt or toggle light
+            handAnim = 0.8f;
+            if (GetInv("Sand") >= 2) {
+                AddInv("Sand", -2); AddInv("Glass", 4);
+                SetBlk(aimBX, aimBY, aimBZ, 24);
+                SpawnParticles(aimBX + 0.5f, aimBY + 0.6f, aimBZ + 0.5f, 255, 168, 52, 8, 4.0f);
+                msg = "Furnace smelted 2 Sand -> 4 Glass!";
+            } else {
+                byte nb = (b == 23) ? (byte)24 : (byte)23;
+                SetBlk(aimBX, aimBY, aimBZ, nb);
+                msg = (nb == 24) ? "Furnace lit! (Bring 2 Sand to smelt Glass)" : "Furnace extinguished.";
+            }
+            return true;
+        }
+        return false;
+    }
+
+    static void DoPlace(bool allowInteract) {
+        if (allowInteract && TryInteractBlock()) return;
+        ItemDef it = items[selKey];
+        if (it.Type != "Block") { msg = "Select a block (1-9) to place, or aim at Door/Chest/TNT/Table!"; return; }
+        if (GetInv(selKey) <= 0) { selKey = "Hand"; return; }
+        UpdateCrosshairTarget();
+        if (!hasAimBlk) { msg = "Aim at a block face to place!"; return; }
+        byte cur = GetBlkFast(placeBX, placeBY, placeBZ);
+        if (cur != 0 && cur != 8) { msg = "Space is occupied!"; return; }
+        if (it.BlockId != 15 && it.BlockId != 20) {
+            if (Math.Abs((placeBX + 0.5f) - px) < 0.72f && Math.Abs((placeBZ + 0.5f) - pz) < 0.72f &&
+                placeBY >= (int)Math.Floor(py) && placeBY <= (int)Math.Floor(py + 1.65f)) {
+                msg = "Too close to place block!";
+                return;
+            }
+            for (int i = 0; i < ents.Count; i++) {
+                Entity e = ents[i];
+                if (!e.Alive || e.Kind >= 6) continue;
+                if (Math.Abs((placeBX + 0.5f) - e.X) < 0.5f + e.Radius &&
+                    Math.Abs((placeBZ + 0.5f) - e.Z) < 0.5f + e.Radius &&
+                    placeBY >= (int)Math.Floor(e.Y) && placeBY <= (int)Math.Floor(e.Y + e.Height)) {
+                    msg = "An entity is blocking that space!";
+                    return;
+                }
+            }
+        }
+        SetBlk(placeBX, placeBY, placeBZ, (byte)it.BlockId);
+        if (it.BlockId == 19 && GetBlkFast(placeBX, placeBY + 1, placeBZ) == 0)
+            SetBlk(placeBX, placeBY + 1, placeBZ, 19); // Place 2-high door
+        AddInv(selKey, -1);
+        if (GetInv(selKey) <= 0) selKey = "Hand";
+        handAnim = 1.0f;
+        msg = "Placed " + it.Name + "!";
+    }
+
+    static bool CollidesBox(float cx, float cy, float cz, float r, float h) {
+        int x0 = (int)Math.Floor(cx - r), x1 = (int)Math.Floor(cx + r);
+        int z0 = (int)Math.Floor(cz - r), z1 = (int)Math.Floor(cz + r);
+        int y0 = (int)Math.Floor(cy + 0.04f), y1 = (int)Math.Floor(cy + h - 0.04f);
+        for (int y = y0; y <= y1; y++)
+            for (int z = z0; z <= z1; z++)
+                for (int x = x0; x <= x1; x++)
+                    if (IsSolid(x, y, z)) return true;
+        return false;
+    }
+
+    static bool CollidesPlayer(float nx, float ny, float nz) {
+        return CollidesBox(nx, ny, nz, 0.27f, 1.72f);
+    }
+
+    static void MovePlayerAxis(float dx, float dz) {
+        // X axis with smooth jump-ledge step assist
+        if (dx != 0f) {
+            float nx = px + dx;
+            if (!CollidesPlayer(nx, py, pz)) {
+                px = nx;
+            } else {
+                float stepY = (float)Math.Floor(py) + 1.02f;
+                float frac = py - (float)Math.Floor(py);
+                if (frac > 0.52f && !CollidesPlayer(nx, stepY, pz)) {
+                    px = nx; py = stepY; if (vy < 0f) vy = 0f;
+                } else vx = 0f;
+            }
+        }
+        // Z axis with smooth jump-ledge step assist
+        if (dz != 0f) {
+            float nz = pz + dz;
+            if (!CollidesPlayer(px, py, nz)) {
+                pz = nz;
+            } else {
+                float stepY = (float)Math.Floor(py) + 1.02f;
+                float frac = py - (float)Math.Floor(py);
+                if (frac > 0.52f && !CollidesPlayer(px, stepY, nz)) {
+                    pz = nz; py = stepY; if (vy < 0f) vy = 0f;
+                } else vz = 0f;
+            }
+        }
+    }
+
+    static void MoveEntitySafe(Entity e, float dt) {
+        float r = e.Radius, h = e.Height;
+        bool onGround = CollidesBox(e.X, e.Y - 0.06f, e.Z, r, h);
+
+        // X axis strictly blocked by solid blocks
+        float nx = e.X + e.VX * dt;
+        bool hitWall = false;
+        if (!CollidesBox(nx, e.Y, e.Z, r, h)) {
+            e.X = nx;
+        } else {
+            float stepY = (float)Math.Floor(e.Y) + 1.02f;
+            float frac = e.Y - (float)Math.Floor(e.Y);
+            if (frac > 0.55f && !CollidesBox(nx, stepY, e.Z, r, h)) {
+                e.X = nx; e.Y = stepY; if (e.VY < 0f) e.VY = 0f;
+            } else {
+                if (onGround && !CollidesBox(nx, e.Y + 1.05f, e.Z, r, h)) e.VY = 7.4f;
+                else hitWall = true;
+                e.VX = 0f;
+            }
+        }
+
+        // Z axis strictly blocked by solid blocks
+        float nz = e.Z + e.VZ * dt;
+        if (!CollidesBox(e.X, e.Y, nz, r, h)) {
+            e.Z = nz;
+        } else {
+            float stepY = (float)Math.Floor(e.Y) + 1.02f;
+            float frac = e.Y - (float)Math.Floor(e.Y);
+            if (frac > 0.55f && !CollidesBox(e.X, stepY, nz, r, h)) {
+                e.Z = nz; e.Y = stepY; if (e.VY < 0f) e.VY = 0f;
+            } else {
+                if (onGround && !CollidesBox(e.X, e.Y + 1.05f, nz, r, h)) e.VY = 7.4f;
+                else hitWall = true;
+                e.VZ = 0f;
+            }
+        }
+
+        if (hitWall && e.Kind <= 5) e.Yaw += 1.9f;
+
+        // Gravity & Y axis collision
+        bool inW = (GetBlkFast((int)Math.Floor(e.X), (int)Math.Floor(e.Y + 0.3f), (int)Math.Floor(e.Z)) == 8);
+        if (inW && e.Kind <= 5) e.VY = Math.Max(e.VY, 2.2f);
+        e.VY -= (inW ? 8.0f : 22.0f) * dt;
+        if (e.VY < -16.0f) e.VY = -16.0f;
+
+        float ny = e.Y + e.VY * dt;
+        if (!CollidesBox(e.X, ny, e.Z, r, h)) {
+            e.Y = ny;
+        } else {
+            if (e.VY < 0f) e.Y = (float)Math.Floor(e.Y + 0.04f);
+            e.VY = 0f;
+        }
+
+        // Unstuck safety (if block was placed near it)
+        if (CollidesBox(e.X, e.Y, e.Z, r, h)) {
+            if (!CollidesBox(e.X, e.Y + 1.02f, e.Z, r, h)) e.Y += 1.02f;
+        }
+    }
+
+    static void UpdatePhysicsAndEntities(float dt, float dayFac) {
+        MovePlayerAxis(vx * dt, vz * dt);
+
+        bool inWater = (GetBlkFast((int)Math.Floor(px), (int)Math.Floor(py + 0.4f), (int)Math.Floor(pz)) == 8);
+        vy -= (inWater ? 7.5f : 23.0f) * dt;
+        if (inWater && vy < -2.2f) vy = -2.2f;
+        if (vy < -16.0f) vy = -16.0f;
+
+        float ny = py + vy * dt;
+        if (!CollidesPlayer(px, ny, pz)) {
+            py = ny;
+        } else {
+            if (vy < 0f) py = (float)Math.Floor(py + 0.05f);
+            vy = 0f;
+        }
+
+        bool onGround = CollidesPlayer(px, py - 0.08f, pz);
+        if (onGround) coyoteTime = 0.10f; else coyoteTime = Math.Max(0f, coyoteTime - dt);
+        if (jumpBuf > 0f) {
+            jumpBuf = Math.Max(0f, jumpBuf - dt);
+            if (coyoteTime > 0f) {
+                vy = 8.45f; // Crisp >1.5 block apex for effortless 1-block climb
+                coyoteTime = 0f; jumpBuf = 0f;
+            } else if (inWater) {
+                vy = 4.0f; jumpBuf = 0f;
+            }
+        }
+
+        float spd2 = vx * vx + vz * vz;
+        if (spd2 > 0.25f) walkPhase += dt * 10.5f;
+        float damp = (float)Math.Exp(-12.0 * dt);
+        vx *= damp; vz *= damp;
+        if (hurtCd > 0f) hurtCd -= dt;
+        if (hitCd > 0f) hitCd -= dt;
+        if (handAnim > 0f) handAnim = Math.Max(0f, handAnim - dt * 4.5f);
+
+        RefreshActiveWindow(false);
+
+        int animalCnt = 0, hostileCnt = 0;
+        float eDamp = (float)Math.Exp(-7.5 * dt);
+
+        for (int i = ents.Count - 1; i >= 0; i--) {
+            Entity e = ents[i];
+            if (!e.Alive) { ents.RemoveAt(i); continue; }
+            if (e.HitFlash > 0f) e.HitFlash -= dt;
+
+            if (e.Kind == 7) { // Particle
+                e.X += e.VX * dt; e.Y += e.VY * dt; e.Z += e.VZ * dt; e.VY -= 18.0f * dt;
+                if (IsSolid((int)Math.Floor(e.X), (int)Math.Floor(e.Y), (int)Math.Floor(e.Z))) {
+                    e.VY = -e.VY * 0.35f; e.VX *= 0.5f; e.VZ *= 0.5f;
+                }
+                e.Life -= dt;
+                if (e.Life <= 0f) e.Alive = false;
+                continue;
+            }
+            if (e.Kind == 8) { // Primed TNT
+                MoveEntitySafe(e, dt);
+                e.VX *= eDamp; e.VZ *= eDamp;
+                e.Fuse -= dt;
+                if (e.Fuse <= 0f) {
+                    e.Alive = false;
+                    ExplodeAt(e.X, e.Y + 0.4f, e.Z, 3.2f, "BOOM! TNT exploded!");
+                }
+                continue;
+            }
+            if (e.Kind == 6) { // Drop
+                MoveEntitySafe(e, dt);
+                e.VX *= eDamp; e.VZ *= eDamp;
+                float dx = px - e.X, dy = (py + 0.8f) - e.Y, dz = pz - e.Z;
+                float d = (float)Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                if (d < 3.8f) {
+                    float pull = 8.5f * dt;
+                    e.X += (dx / (d + 0.01f)) * pull;
+                    e.Y += (dy / (d + 0.01f)) * pull;
+                    e.Z += (dz / (d + 0.01f)) * pull;
+                }
+                if (d < 1.15f) {
+                    AddInv(e.DropKey, 1);
+                    msg = "Picked up +1 " + e.DropKey + "!";
+                    e.Alive = false;
+                } else {
+                    e.Life -= dt;
+                    if (e.Life <= 0f) e.Alive = false;
+                }
+                continue;
+            }
+
+            // Despawn very far entities in infinite world
+            float pdx = px - e.X, pdz = pz - e.Z;
+            float pdist = (float)Math.Sqrt(pdx * pdx + pdz * pdz);
+            if (pdist > 52.0f) { e.Alive = false; continue; }
+
+            if (e.Kind <= 3) animalCnt++; else hostileCnt++;
+
+            if (e.Kind == 4 || e.Kind == 5) {
+                // Zombies burn in bright sunlight
+                if (e.Kind == 4 && dayFac > 0.78f) {
+                    int sx = (int)Math.Floor(e.X), sy = (int)Math.Floor(e.Y + 1.5f), sz = (int)Math.Floor(e.Z);
+                    if (GetSunFast(sx, sy, sz) >= 13) {
+                        e.BurnTimer += dt;
+                        if (e.BurnTimer > 1.1f) {
+                            e.BurnTimer = 0f; e.HP -= 2; e.HitFlash = 0.2f;
+                            SpawnParticles(e.X, e.Y + 1.4f, e.Z, 255, 148, 36, 4, 3.5f);
+                            if (e.HP <= 0) { e.Alive = false; continue; }
+                        }
+                    }
+                }
+                if (pdist < 14.0f && pdist > 0.7f) {
+                    float spd = (e.Kind == 5) ? 2.5f : 2.1f;
+                    e.Yaw = (float)Math.Atan2(pdx, pdz);
+                    e.VX += (pdx / pdist) * spd * 6.5f * dt;
+                    e.VZ += (pdz / pdist) * spd * 6.5f * dt;
+                } else {
+                    e.AITimer -= dt;
+                    if (e.AITimer <= 0f) {
+                        e.Yaw = (float)(rng.NextDouble() * 6.28);
+                        e.AITimer = 1.2f + (float)rng.NextDouble() * 2.2f;
+                    }
+                }
+                if (e.Kind == 4 && pdist < 1.35f && Math.Abs(py - e.Y) < 1.5f && hurtCd <= 0f) {
+                    hp = Math.Max(0, hp - 1); hurtCd = 0.85f;
+                    msg = "Ouch! Zombie hit you! (Press H to eat Food)";
+                }
+                if (e.Kind == 5) {
+                    if (pdist < 2.8f && Math.Abs(py - e.Y) < 1.8f) {
+                        if (e.Fuse == 0f) msg = "Sssss... Creeper is about to blow!";
+                        e.Fuse += dt;
+                        if (e.Fuse >= 1.15f) {
+                            e.Alive = false;
+                            ExplodeAt(e.X, e.Y + 0.5f, e.Z, 2.5f, "BOOM! Creeper exploded!");
+                            continue;
+                        }
+                    } else if (e.Fuse > 0f) e.Fuse = Math.Max(0f, e.Fuse - dt);
+                }
+            } else {
+                e.AITimer -= dt;
+                if (e.AITimer <= 0f) {
+                    e.Yaw = (float)(rng.NextDouble() * 6.28);
+                    e.AITimer = 1.2f + (float)rng.NextDouble() * 2.8f;
+                }
+                if (e.AITimer > 0.8f) {
+                    float spd = (e.Kind == 3) ? 1.75f : 1.25f;
+                    e.VX += (float)Math.Sin(e.Yaw) * spd * 6.5f * dt;
+                    e.VZ += (float)Math.Cos(e.Yaw) * spd * 6.5f * dt;
+                }
+            }
+
+            float eSpd = e.VX * e.VX + e.VZ * e.VZ;
+            if (eSpd > 0.15f) e.WalkCycle += dt * 7.5f;
+
+            MoveEntitySafe(e, dt);
+            e.VX *= eDamp; e.VZ *= eDamp;
+        }
+
+        // Dark-only hostile spawning & ambient wildlife
+        spawnTimer -= dt;
+        if (spawnTimer <= 0f) {
+            spawnTimer = 1.2f;
+            if (hostileCnt < 10) {
+                for (int tries = 0; tries < 6; tries++) {
+                    double ang = rng.NextDouble() * 6.28;
+                    double rad = 11.0 + rng.NextDouble() * 17.0;
+                    int sx = (int)Math.Floor(px + Math.Sin(ang) * rad);
+                    int sz = (int)Math.Floor(pz + Math.Cos(ang) * rad);
+                    for (int sy = WY - 4; sy >= 2; sy--) {
+                        if (IsSolid(sx, sy - 1, sz) && GetBlkFast(sx, sy, sz) == 0 && GetBlkFast(sx, sy + 1, sz) == 0) {
+                            float effLight = Math.Max((GetSunFast(sx, sy, sz) / 15.0f) * dayFac, GetTorchFast(sx, sy, sz) / 15.0f);
+                            if (effLight < 0.35f) {
+                                SpawnEnt((rng.Next(100) < 55) ? 4 : 5, sx + 0.5f, sy + 0.01f, sz + 0.5f);
+                                tries = 99;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (animalCnt < 12 && dayFac > 0.55f) {
+                double ang = rng.NextDouble() * 6.28;
+                double rad = 12.0 + rng.NextDouble() * 18.0;
+                int sx = (int)Math.Floor(px + Math.Sin(ang) * rad);
+                int sz = (int)Math.Floor(pz + Math.Cos(ang) * rad);
+                int sy = SampleHeight(sx, sz);
+                if (GetBlkFast(sx, sy, sz) == 1 && GetBlkFast(sx, sy + 1, sz) == 0 && GetBlkFast(sx, sy + 2, sz) == 0)
+                    SpawnEnt(rng.Next(4), sx + 0.5f, sy + 1.01f, sz + 0.5f);
+            }
+        }
+
+        if (hp <= 0) {
+            px = 4.5f; pz = 4.5f; RefreshActiveWindow(true);
+            py = SampleHeight(4, 4) + 1.05f;
+            hp = maxHp; msg = "You fainted! Respawned at village plaza.";
+        }
+    }
+
+    static void EnsureBuffers() {
+        int winW = 100, winH = 30;
+        try { winW = Console.WindowWidth; winH = Console.WindowHeight; } catch {}
+        winW = ClampI(winW, 60, 240);
+        winH = ClampI(winH, 18, 80);
+        int newVW = winW - 1;
+        int newVH = winH - 4;
+        int newPixW = newVW;
+        int newPixH = hdMode ? (newVH * 2) : newVH;
+
+        if (winW != curWinW || winH != curWinH || newPixW != pixW || newPixH != pixH) {
+            curWinW = winW; curWinH = winH;
+            vw = newVW; vh = newVH;
+            pixW = newPixW; pixH = newPixH;
+            int n = pixW * pixH;
+            pixR = new byte[n]; pixG = new byte[n]; pixB = new byte[n];
+            pixFgR = new byte[n]; pixFgG = new byte[n]; pixFgB = new byte[n];
+            pixCh = new byte[n];
+            zbuf = new float[n];
+            int needBytes = vw * (vh + 8) * 52 + 16384;
+            if (outBuf == null || outBuf.Length < needBytes) outBuf = new byte[needBytes];
+            try { Console.Clear(); } catch {}
+        }
+    }
+
+    static void DrawEntitySprite(Entity e, float cx, float cy, float cz, float fovX, float fovY,
+        float dayFac, float sunLR, float sunLG, float sunLB, byte fogR, byte fogG, byte fogB, float maxDist)
+    {
+        if (cz < 0.42f || cz > maxDist - 1.5f) return;
+
+        // Compute relative viewing angle: 0 Front, 1 Back, 2 Side
+        int viewMode = 0;
+        bool flipU = false;
+        if (e.Kind <= 5) {
+            float tcx = px - e.X, tcz = pz - e.Z;
+            float invD = 1f / ((float)Math.Sqrt(tcx * tcx + tcz * tcz) + 0.0001f);
+            tcx *= invD; tcz *= invD;
+            float efX = (float)Math.Sin(e.Yaw), efZ = (float)Math.Cos(e.Yaw);
+            float erX = (float)Math.Cos(e.Yaw), erZ = -(float)Math.Sin(e.Yaw);
+            float dotF = tcx * efX + tcz * efZ;
+            float dotR = tcx * erX + tcz * erZ;
+            if (dotF > 0.55f) viewMode = 0;
+            else if (dotF < -0.55f) viewMode = 1;
+            else { viewMode = 2; flipU = (dotR > 0f); } // Head faces movement direction on screen
+        }
+
+        float wWorld = 0.85f, hWorld = 0.95f;
+        if (e.Kind <= 2) { wWorld = (viewMode == 2) ? 1.28f : 0.84f; hWorld = (e.Kind == 2) ? 1.05f : 0.92f; }
+        else if (e.Kind == 3) { wWorld = (viewMode == 2) ? 0.78f : 0.54f; hWorld = 0.66f; }
+        else if (e.Kind == 4) { wWorld = (viewMode == 2) ? 0.72f : 0.86f; hWorld = 1.85f; }
+        else if (e.Kind == 5) { wWorld = (viewMode == 2) ? 0.68f : 0.78f; hWorld = 1.75f; }
+        else if (e.Kind == 6) { wWorld = 0.34f; hWorld = 0.34f; }
+        else if (e.Kind == 7) { wWorld = 0.15f; hWorld = 0.15f; }
+        else if (e.Kind == 8) { wWorld = 0.95f; hWorld = 0.95f; }
+
+        float bob = (e.Kind == 6) ? (float)Math.Sin(gameTime * 5.0f) * 0.12f : 0f;
+        float ndcX = (cx / cz) / fovX;
+        float ndcYTop = ((cy + hWorld + bob) / cz) / fovY;
+        float ndcYBot = ((cy + bob) / cz) / fovY;
+
+        int scrX = (int)((ndcX + 1.0f) * 0.5f * pixW);
+        int yTop = (int)((1.0f - ndcYTop) * 0.5f * pixH);
+        int yBot = (int)((1.0f - ndcYBot) * 0.5f * pixH);
+        int scrH = Math.Max(1, yBot - yTop);
+        int scrW = Math.Max(1, (int)((wWorld / cz) / (2.0f * fovX) * pixW));
+
+        int x0 = scrX - scrW / 2, x1 = x0 + scrW;
+        if (x1 < 0 || x0 >= pixW || yBot < 0 || yTop >= pixH) return;
+
+        int ex = (int)Math.Floor(e.X), ey = (int)Math.Floor(e.Y + 0.5f), ez = (int)Math.Floor(e.Z);
+        float sL = (GetSunFast(ex, ey, ez) / 15f) * dayFac;
+        float tL = GetTorchFast(ex, ey, ez) / 15f;
+        float litR = Math.Min(1.25f, 0.14f + sL * sunLR + tL * 1.15f);
+        float litG = Math.Min(1.25f, 0.15f + sL * sunLG + tL * 0.74f);
+        float litB = Math.Min(1.25f, 0.18f + sL * sunLB + tL * 0.34f);
+
+        float fogStart = maxDist * 0.58f;
+        float fogT = ClampF((cz - fogStart) / (maxDist - fogStart), 0f, 0.92f);
+
+        bool flash = (e.HitFlash > 0f) ||
+                     (e.Kind == 5 && e.Fuse > 0f && (((int)(gameTime * 14f)) & 1) == 0) ||
+                     (e.Kind == 8 && (((int)(gameTime * 12f)) & 1) == 0);
+        float legOff = (float)Math.Sin(e.WalkCycle) * 0.07f;
+
+        int sy0 = Math.Max(0, yTop), sy1 = Math.Min(pixH - 1, yBot);
+        int sx0 = Math.Max(0, x0), sx1 = Math.Min(pixW - 1, x1);
+
+        for (int sy = sy0; sy <= sy1; sy++) {
+            float v = (scrH <= 1) ? 0.5f : (float)(sy - yTop) / scrH;
+            int rowOff = sy * pixW;
+            for (int sx = sx0; sx <= sx1; sx++) {
+                int idx = rowOff + sx;
+                if (cz >= zbuf[idx]) continue;
+                float uRaw = (scrW <= 1) ? 0.5f : (float)(sx - x0) / scrW;
+                float u = flipU ? (1f - uRaw) : uRaw;
+
+                bool draw = false;
+                float r = 255, g = 255, b = 255;
+                byte ch = (byte)'#';
+
+                if (e.Kind == 7) {
+                    draw = true; r = e.R; g = e.G; b = e.B; ch = (byte)'*';
+                } else if (e.Kind == 6) {
+                    draw = true;
+                    float bevel = (u < 0.25f || v < 0.25f) ? 1.18f : 0.92f;
+                    r = e.R * bevel; g = e.G * bevel; b = e.B * bevel; ch = (byte)'o';
+                } else if (e.Kind == 8) { // Primed TNT
+                    draw = true;
+                    if (v > 0.34f && v < 0.66f) { r = 240; g = 240; b = 240; ch = (byte)'T'; }
+                    else { r = 224; g = 52; b = 40; ch = (byte)'#'; }
+                } else if (e.Kind <= 2) { // Quadrupeds: 0 Pig, 1 Sheep, 2 Cow
+                    float bodyR = 242, bodyG = 166, bodyB = 178, legR = 204, legG = 132, legB = 144;
+                    float headR = 242, headG = 166, headB = 178;
+                    if (e.Kind == 1) {
+                        float w = (((int)(u * 6) + (int)(v * 6)) & 1) == 0 ? 244 : 224;
+                        bodyR = w; bodyG = w; bodyB = w - 4;
+                        headR = 216; headG = 194; headB = 166;
+                        legR = 148; legG = 134; legB = 120;
+                    } else if (e.Kind == 2) {
+                        bool spot = (((int)(u * 4.5f) + (int)(v * 3.5f)) & 1) == 0;
+                        bodyR = spot ? 236 : 96; bodyG = spot ? 234 : 66; bodyB = spot ? 228 : 46;
+                        headR = 104; headG = 72; headB = 50;
+                        legR = 74; legG = 52; legB = 36;
+                    }
+
+                    if (viewMode == 2) { // SIDE PROFILE (head at left u<0.34, tail at right u>0.88)
+                        if (u < 0.34f && v > 0.10f && v < 0.56f) {
+                            draw = true; r = headR; g = headG; b = headB; ch = (byte)'#';
+                            if (u < 0.14f && v > 0.30f && v < 0.50f) { // Snout / Muzzle
+                                r = (e.Kind == 0) ? 220 : 196; g = (e.Kind == 0) ? 124 : 172; b = (e.Kind == 0) ? 140 : 162; ch = (byte)':';
+                            } else if (u > 0.12f && u < 0.24f && v > 0.18f && v < 0.30f) { // Side Eye
+                                r = 24; g = 24; b = 28; ch = (byte)'o';
+                            } else if (e.Kind == 2 && u > 0.22f && v < 0.20f) { // Cow Horn
+                                r = 224; g = 218; b = 198;
+                            }
+                        } else if (u >= 0.26f && u <= 0.88f && v >= 0.22f && v <= 0.72f) {
+                            draw = true; r = bodyR; g = bodyG; b = bodyB; ch = (e.Kind == 1) ? (byte)'@' : (byte)'#';
+                        } else if (u > 0.88f && u < 0.97f && v > 0.32f && v < 0.50f) { // Tail
+                            draw = true; r = legR; g = legG; b = legB; ch = (byte)'-';
+                        } else if (v > 0.72f) { // Front & Back animated legs
+                            bool fLeg = (u > 0.28f + legOff && u < 0.44f + legOff);
+                            bool bLeg = (u > 0.70f - legOff && u < 0.86f - legOff);
+                            if (fLeg || bLeg) { draw = true; r = legR; g = legG; b = legB; ch = (byte)'|'; }
+                        }
+                    } else if (viewMode == 1) { // BACK VIEW
+                        if (v < 0.74f) {
+                            draw = true; r = bodyR * 0.92f; g = bodyG * 0.92f; b = bodyB * 0.92f; ch = (byte)'#';
+                            if (u > 0.42f && u < 0.58f && v > 0.34f && v < 0.52f) { r = legR; g = legG; b = legB; ch = (byte)'o'; }
+                        } else if (u < 0.34f || u > 0.66f) {
+                            draw = true; r = legR; g = legG; b = legB; ch = (byte)'|';
+                        }
+                    } else { // FRONT VIEW
+                        if (v < 0.76f) {
+                            draw = true;
+                            if (e.Kind == 1 && (u < 0.24f || u > 0.76f || v < 0.16f || v > 0.58f)) {
+                                r = bodyR; g = bodyG; b = bodyB; ch = (byte)'@';
+                            } else {
+                                r = (e.Kind == 2 && v > 0.55f) ? bodyR : headR;
+                                g = (e.Kind == 2 && v > 0.55f) ? bodyG : headG;
+                                b = (e.Kind == 2 && v > 0.55f) ? bodyB : headB;
+                                ch = (byte)':';
+                            }
+                            if (v > 0.36f && v < 0.58f && u > 0.30f && u < 0.70f) {
+                                r = (e.Kind == 0) ? 222 : 196; g = (e.Kind == 0) ? 126 : 172; b = (e.Kind == 0) ? 142 : 162;
+                            } else if (v > 0.20f && v < 0.32f && ((u > 0.24f && u < 0.36f) || (u > 0.64f && u < 0.76f))) {
+                                r = 24; g = 24; b = 28; ch = (byte)'o';
+                            }
+                        } else if (u < 0.34f || u > 0.66f) {
+                            draw = true; r = legR; g = legG; b = legB; ch = (byte)'|';
+                        }
+                    }
+                } else if (e.Kind == 3) { // Chicken
+                    if (viewMode == 2) { // Side Chicken
+                        if (u < 0.36f && v > 0.08f && v < 0.50f) {
+                            draw = true; r = 246; g = 246; b = 242; ch = (byte)'w';
+                            if (u < 0.14f && v > 0.22f && v < 0.36f) { r = 238; g = 178; b = 52; ch = (byte)'<'; } // Beak
+                            else if (u < 0.16f && v >= 0.36f && v < 0.48f) { r = 216; g = 48; b = 48; ch = (byte)'v'; } // Wattle
+                            else if (u > 0.16f && u < 0.26f && v > 0.16f && v < 0.26f) { r = 24; g = 24; b = 28; }
+                        } else if (u >= 0.28f && u <= 0.88f && v >= 0.30f && v <= 0.74f) {
+                            draw = true;
+                            bool wing = (u > 0.40f && u < 0.76f && v > 0.40f && v < 0.66f);
+                            r = wing ? 226 : 246; g = wing ? 226 : 246; b = wing ? 220 : 242; ch = (byte)'w';
+                        } else if (v > 0.74f && u > 0.42f + legOff && u < 0.66f + legOff) {
+                            draw = true; r = 228; g = 168; b = 46; ch = (byte)'|';
+                        }
+                    } else {
+                        if (v < 0.72f) {
+                            draw = true; r = 246; g = 246; b = 242; ch = (byte)'w';
+                            if (viewMode == 0) {
+                                if (v > 0.30f && v < 0.48f && u > 0.34f && u < 0.66f) { r = 238; g = 178; b = 52; ch = (byte)'>'; }
+                                else if (v >= 0.48f && v < 0.62f && u > 0.42f && u < 0.58f) { r = 216; g = 48; b = 48; ch = (byte)'v'; }
+                                else if (v > 0.18f && v < 0.28f && ((u > 0.26f && u < 0.36f) || (u > 0.64f && u < 0.74f))) { r = 24; g = 24; b = 28; }
+                            }
+                        } else if (u > 0.30f && u < 0.70f) {
+                            draw = true; r = 228; g = 168; b = 46; ch = (byte)'|';
+                        }
+                    }
+                } else if (e.Kind == 4) { // Zombie
+                    if (viewMode == 2) { // Side Zombie with outstretched arms
+                        if (v < 0.27f && u > 0.26f && u < 0.74f) {
+                            draw = true; r = 78; g = 136; b = 64; ch = (byte)'#';
+                            if (u < 0.38f && v > 0.11f && v < 0.19f) { r = 22; g = 28; b = 22; ch = (byte)'o'; }
+                        } else if (v >= 0.28f && v < 0.44f && u < 0.40f) {
+                            draw = true; r = 74; g = 128; b = 60; ch = (byte)'='; // Outstretched arm
+                        } else if (v >= 0.27f && v < 0.64f && u >= 0.32f && u <= 0.70f) {
+                            draw = true; r = 44; g = 148; b = 158; ch = (byte)'=';
+                        } else if (v >= 0.64f && u > 0.32f + legOff && u < 0.68f + legOff) {
+                            draw = true; r = 56; g = 62; b = 128; ch = (byte)'|';
+                        }
+                    } else {
+                        if (v < 0.27f && u > 0.20f && u < 0.80f) {
+                            draw = true; r = 78; g = 136; b = 64; ch = (byte)'#';
+                            if (viewMode == 0 && v > 0.11f && v < 0.19f && ((u > 0.28f && u < 0.44f) || (u > 0.56f && u < 0.72f))) { r = 22; g = 28; b = 22; ch = (byte)'o'; }
+                        } else if (v >= 0.27f && v < 0.64f) {
+                            draw = true;
+                            bool arm = (u < 0.20f || u > 0.80f);
+                            r = arm ? 74 : 44; g = arm ? 128 : 148; b = arm ? 60 : 158; ch = (byte)'=';
+                        } else if (v >= 0.64f && (u < 0.44f || u > 0.56f)) {
+                            draw = true; r = 56; g = 62; b = 128; ch = (byte)'|';
+                        }
+                    }
+                } else if (e.Kind == 5) { // Creeper
+                    if (u > 0.18f && u < 0.82f) {
+                        if (v < 0.30f) {
+                            draw = true;
+                            bool face = (viewMode == 0 && ((v > 0.08f && v < 0.17f && ((u > 0.28f && u < 0.44f) || (u > 0.56f && u < 0.72f))) || (v >= 0.17f && v < 0.27f && u > 0.38f && u < 0.62f))) ||
+                                        (viewMode == 2 && u < 0.32f && v > 0.09f && v < 0.22f);
+                            if (face) { r = 20; g = 24; b = 20; ch = (byte)'X'; }
+                            else { r = 72; g = 186; b = 68; ch = (byte)'%'; }
+                        } else if (v < 0.78f) {
+                            draw = true;
+                            bool cam = (((int)(u * 5) + (int)(v * 7)) & 1) == 0;
+                            r = cam ? 66 : 94; g = cam ? 172 : 204; b = cam ? 58 : 84; ch = (byte)'%';
+                        } else if (u < 0.44f || u > 0.56f) {
+                            draw = true; r = 52; g = 142; b = 46; ch = (byte)'#';
+                        }
+                    }
+                }
+
+                if (draw) {
+                    if (flash) { r = 255; g = 250; b = 245; }
+                    else {
+                        r = r * litR; g = g * litG; b = b * litB;
+                        if (e == aimEnt && (sx == sx0 || sx == sx1 || sy == sy0)) { r = 255; g = 236; b = 82; }
+                    }
+                    r = r + (fogR - r) * fogT; g = g + (fogG - g) * fogT; b = b + (fogB - b) * fogT;
+                    pixR[idx] = ClampB(r); pixG[idx] = ClampB(g); pixB[idx] = ClampB(b);
+                    if (!hdMode) {
+                        pixFgR[idx] = ClampB(r * 0.55f + 90f);
+                        pixFgG[idx] = ClampB(g * 0.55f + 90f);
+                        pixFgB[idx] = ClampB(b * 0.55f + 90f);
+                        pixCh[idx] = ch;
+                    }
+                    zbuf[idx] = cz;
+                }
+            }
+        }
+    }
+
+    static void PutHandPx(int x, int y, byte r, byte g, byte b, byte ch) {
+        if (x < 0 || x >= pixW || y < 0 || y >= pixH) return;
+        int idx = y * pixW + x;
+        pixR[idx] = r; pixG[idx] = g; pixB[idx] = b;
+        if (!hdMode) {
+            pixFgR[idx] = ClampB(r * 0.65f + 75f);
+            pixFgG[idx] = ClampB(g * 0.65f + 75f);
+            pixFgB[idx] = ClampB(b * 0.65f + 75f);
+            pixCh[idx] = ch;
+        }
+    }
+
+    static void DrawFirstPersonHand() {
+        ItemDef it = items[selKey];
+        float scale = ClampF(pixH / 44.0f, 0.72f, 1.85f);
+        int sw = (int)(18 * scale);
+        int sh = (int)(16 * scale);
+        if (!hdMode) sh = Math.Max(6, sh / 2);
+
+        float bobX = (float)Math.Sin(walkPhase) * (2.4f * scale);
+        float bobY = (float)Math.Abs(Math.Cos(walkPhase)) * (1.8f * scale);
+
+        // Combine one-shot swing with continuous mining chopping motion
+        float swing = (float)Math.Sin(handAnim * Math.PI);
+        float mWave = isMining ? (0.5f - 0.5f * (float)Math.Cos(mineSwingPhase)) : 0f;
+        float act = Math.Max(swing, mWave);
+        float swX = -act * (12.5f * scale);
+        float swY = -act * (6.0f * scale) + (isMining ? (float)Math.Sin(mineSwingPhase) * (2.5f * scale) : 0f);
+
+        int ox = pixW - sw - (int)(3 * scale) + (int)(bobX + swX);
+        int oy = pixH - sh + (int)(2 * scale + bobY + swY);
+
+        for (int py0 = 0; py0 < sh; py0++) {
+            float v = (float)py0 / Math.Max(1, sh - 1);
+            for (int px0 = 0; px0 < sw; px0++) {
+                float u = (float)px0 / Math.Max(1, sw - 1);
+                // Slight forward tilt when mining
+                float ut = u + (isMining ? (v - 0.5f) * mWave * 0.25f : 0f);
+                bool draw = false;
+                byte r = 224, g = 174, b = 134, ch = (byte)'#';
+
+                if (it.Type == "Block") {
+                    if (ut >= 0.10f && ut <= 0.68f && v >= 0.14f && v <= 0.78f) {
+                        float bu = (ut - 0.10f) / 0.58f;
+                        float bv = (v - 0.14f) / 0.64f;
+                        float pr, pg, pb; byte pa;
+                        int faceAxis = (bv < 0.28f) ? 1 : (bu > 0.72f ? 2 : 0);
+                        float shade = (faceAxis == 1) ? 1.08f : (faceAxis == 2 ? 0.72f : 0.92f);
+                        SampleBlockTex((byte)it.BlockId, faceAxis, 1, bu, 1f - bv, gameTime, out pr, out pg, out pb, out pa);
+                        draw = true;
+                        r = ClampB(pr * shade); g = ClampB(pg * shade); b = ClampB(pb * shade); ch = pa;
+                    } else if (ut >= 0.58f && ut <= 0.96f && v >= 0.52f && v <= 1.0f) {
+                        draw = true;
+                        bool cuff = (v > 0.84f);
+                        r = cuff ? (byte)54 : (byte)224; g = cuff ? (byte)138 : (byte)172; b = cuff ? (byte)162 : (byte)132;
+                        ch = (byte)'=';
+                    }
+                } else if (it.Type == "Tool" && it.Tier > 0) {
+                    float headDist = Math.Abs((v - 0.18f) - (ut - 0.42f) * (ut - 0.42f) * 1.1f);
+                    bool head = (ut >= 0.08f && ut <= 0.78f && headDist < 0.11f);
+                    float diag = (ut - 0.42f) - (v - 0.18f) * 0.52f;
+                    bool stick = (v >= 0.18f && v <= 0.88f && Math.Abs(diag) < 0.07f);
+                    bool arm = (ut >= 0.54f && ut <= 0.96f && v >= 0.58f && v <= 1.0f);
+                    if (head) {
+                        draw = true; float shd = (v < 0.19f) ? 1.12f : 0.85f;
+                        r = ClampB(it.R * shd); g = ClampB(it.G * shd); b = ClampB(it.B * shd); ch = (byte)'=';
+                    } else if (arm) {
+                        draw = true;
+                        bool cuff = (v > 0.86f);
+                        r = cuff ? (byte)54 : (byte)224; g = cuff ? (byte)138 : (byte)172; b = cuff ? (byte)162 : (byte)132;
+                        ch = (byte)'=';
+                    } else if (stick) {
+                        draw = true; r = 136; g = 92; b = 46; ch = (byte)'|';
+                    }
+                } else if (it.Type == "Sword") {
+                    float diag = (ut - 0.24f) - (v - 0.06f) * 0.58f;
+                    bool blade = (v >= 0.04f && v <= 0.64f && Math.Abs(diag) < 0.095f);
+                    bool guard = (v >= 0.56f && v <= 0.68f && ut >= 0.30f && ut <= 0.78f);
+                    bool hilt = (v > 0.66f && v <= 0.86f && Math.Abs(diag) < 0.065f);
+                    bool arm = (ut >= 0.58f && ut <= 0.96f && v >= 0.62f && v <= 1.0f);
+                    if (blade) {
+                        draw = true; bool edge = Math.Abs(diag) < 0.03f;
+                        r = edge ? (byte)220 : it.R; g = edge ? (byte)252 : it.G; b = edge ? (byte)255 : it.B; ch = (byte)'/';
+                    } else if (guard) {
+                        draw = true; r = 186; g = 148; b = 68; ch = (byte)'+';
+                    } else if (arm) {
+                        draw = true;
+                        bool cuff = (v > 0.86f);
+                        r = cuff ? (byte)54 : (byte)224; g = cuff ? (byte)138 : (byte)172; b = cuff ? (byte)162 : (byte)132;
+                        ch = (byte)'=';
+                    } else if (hilt) {
+                        draw = true; r = 122; g = 82; b = 42; ch = (byte)'|';
+                    }
+                } else {
+                    float armSlope = ut - (0.36f + v * 0.30f);
+                    if (v >= 0.32f && armSlope >= 0f && armSlope <= 0.42f) {
+                        draw = true;
+                        bool side = (armSlope > 0.30f);
+                        bool sleeve = (v > 0.82f);
+                        if (sleeve) { r = side ? (byte)38 : (byte)54; g = side ? (byte)112 : (byte)142; b = side ? (byte)134 : (byte)168; }
+                        else { r = side ? (byte)188 : (byte)226; g = side ? (byte)142 : (byte)176; b = side ? (byte)106 : (byte)136; }
+                        ch = (byte)'#';
+                    }
+                }
+
+                if (draw) PutHandPx(ox + px0, oy + py0, r, g, b, ch);
+            }
+        }
+    }
+
+    static void AppendByte(byte b) { outBuf[outPos++] = b; }
+    static void AppendAscii(string s) { for (int i = 0; i < s.Length; i++) outBuf[outPos++] = (byte)s[i]; }
+    static void AppendInt(int v) {
+        if (v >= 100) {
+            outBuf[outPos++] = (byte)('0' + (v / 100));
+            outBuf[outPos++] = (byte)('0' + ((v / 10) % 10));
+            outBuf[outPos++] = (byte)('0' + (v % 10));
+        } else if (v >= 10) {
+            outBuf[outPos++] = (byte)('0' + (v / 10));
+            outBuf[outPos++] = (byte)('0' + (v % 10));
+        } else outBuf[outPos++] = (byte)('0' + v);
+    }
+    static void AppendFgRgb(int r, int g, int b) {
+        outBuf[outPos++] = 27; outBuf[outPos++] = (byte)'[';
+        outBuf[outPos++] = (byte)'3'; outBuf[outPos++] = (byte)'8'; outBuf[outPos++] = (byte)';';
+        outBuf[outPos++] = (byte)'2'; outBuf[outPos++] = (byte)';';
+        AppendInt(r); outBuf[outPos++] = (byte)';'; AppendInt(g); outBuf[outPos++] = (byte)';'; AppendInt(b); outBuf[outPos++] = (byte)'m';
+    }
+    static void AppendBgRgb(int r, int g, int b) {
+        outBuf[outPos++] = 27; outBuf[outPos++] = (byte)'[';
+        outBuf[outPos++] = (byte)'4'; outBuf[outPos++] = (byte)'8'; outBuf[outPos++] = (byte)';';
+        outBuf[outPos++] = (byte)'2'; outBuf[outPos++] = (byte)';';
+        AppendInt(r); outBuf[outPos++] = (byte)';'; AppendInt(g); outBuf[outPos++] = (byte)';'; AppendInt(b); outBuf[outPos++] = (byte)'m';
+    }
+    static void AppendFgBgRgb(int fr, int fg, int fb, int br, int bg, int bb) {
+        outBuf[outPos++] = 27; outBuf[outPos++] = (byte)'[';
+        outBuf[outPos++] = (byte)'3'; outBuf[outPos++] = (byte)'8'; outBuf[outPos++] = (byte)';';
+        outBuf[outPos++] = (byte)'2'; outBuf[outPos++] = (byte)';';
+        AppendInt(fr); outBuf[outPos++] = (byte)';'; AppendInt(fg); outBuf[outPos++] = (byte)';'; AppendInt(fb); outBuf[outPos++] = (byte)';';
+        outBuf[outPos++] = (byte)'4'; outBuf[outPos++] = (byte)'8'; outBuf[outPos++] = (byte)';';
+        outBuf[outPos++] = (byte)'2'; outBuf[outPos++] = (byte)';';
+        AppendInt(br); outBuf[outPos++] = (byte)';'; AppendInt(bg); outBuf[outPos++] = (byte)';'; AppendInt(bb); outBuf[outPos++] = (byte)'m';
+    }
+
+    static string[] BuildCraftModal(out int modalW, out int modalH, out int[] rowColors) {
+        modalW = Math.Min(56, vw - 2);
+        string tbl = HasTableNear() ? "READY" : "NONE (craft #3 or enter Cabin)";
+        List<string> lines = new List<string>();
+        List<int> cols = new List<int>();
+        lines.Add("+" + new string('-', modalW - 2) + "+"); cols.Add(0);
+        lines.Add("| " + Pad("CRAFTING MENU  (1-9: Craft | C or Esc: Close)", modalW - 4) + " |"); cols.Add(1);
+        lines.Add("| " + Pad("Craft Table: " + tbl, modalW - 4) + " |"); cols.Add(2);
+        lines.Add("+" + new string('-', modalW - 2) + "+"); cols.Add(0);
+        for (int i = 0; i < recipes.Length; i++) {
+            Recipe r = recipes[i];
+            bool ok = CanCraft(r);
+            string st = ok ? "[OK]" : "[NO]";
+            string req = r.NeedTable ? "*" : " ";
+            string row = string.Format("[{0}]{1}{2} : {3} {4}", i + 1, req, Pad(r.Name, 12), Pad(r.Desc, 16), st);
+            lines.Add("| " + Pad(row, modalW - 4) + " |");
+            cols.Add(ok ? 3 : 4);
+        }
+        lines.Add("+" + new string('-', modalW - 2) + "+"); cols.Add(0);
+        lines.Add("| " + Pad("* Needs Table | E:Door/Chest/TNT/Furnace | X:RT", modalW - 4) + " |"); cols.Add(5);
+        lines.Add("+" + new string('-', modalW - 2) + "+"); cols.Add(0);
+        modalH = lines.Count;
+        rowColors = cols.ToArray();
+        return lines.ToArray();
+    }
+
+    static void RenderFrame(float dayFac, float sunX, float sunY, float sunZ,
+        byte skyTR, byte skyTG, byte skyTB, byte skyHR, byte skyHG, byte skyHB,
+        float sunLR, float sunLG, float sunLB, bool isNight, string phaseName)
+    {
+        EnsureBuffers();
+        if (lightDirty) RebuildLighting();
+
+        float camX = px, camY = py + 1.54f, camZ = pz;
+        float cosY = (float)Math.Cos(yaw), sinY = (float)Math.Sin(yaw);
+        float cosP = (float)Math.Cos(pitch), sinP = (float)Math.Sin(pitch);
+        float fwdX = cosP * sinY, fwdY = sinP, fwdZ = cosP * cosY;
+        float rgtX = cosY, rgtY = 0f, rgtZ = -sinY;
+        float upX = -sinP * sinY, upY = cosP, upZ = -sinP * cosY;
+
+        float physH = hdMode ? (float)pixH : (float)(pixH * 2);
+        float aspect = (float)pixW / Math.Max(1f, physH);
+        float fovX = 0.88f;
+        float fovY = ClampF(fovX / aspect, 0.34f, 0.92f);
+
+        bool headInWater = (GetBlkFast((int)Math.Floor(camX), (int)Math.Floor(camY), (int)Math.Floor(camZ)) == 8);
+        float maxDist = farView ? 34.0f : 23.0f;
+        int maxSteps = farView ? 58 : 40;
+        float fogStart = maxDist * 0.56f;
+        float torchFlicker = 0.94f + 0.06f * (float)Math.Sin(gameTime * 11.0f);
+        float animT = gameTime;
+
+        int pW = pixW, pH = pixH;
+        bool useHd = hdMode, useRT = rtEnabled;
+        bool hasAim = hasAimBlk;
+        int aBX = aimBX, aBY = aimBY, aBZ = aimBZ;
+        int mX = mineX, mY = mineY, mZ = mineZ;
+        float mProg = mineProgress;
+
+        Parallel.For(0, pH, delegate(int sy) {
+            float ndcY = 1.0f - (sy + 0.5f) / pH * 2.0f;
+            float ay = ndcY * fovY;
+            int rowOff = sy * pW;
+
+            for (int sx = 0; sx < pW; sx++) {
+                float ndcX = (sx + 0.5f) / pW * 2.0f - 1.0f;
+                float ax = ndcX * fovX;
+
+                float rx = fwdX + rgtX * ax + upX * ay;
+                float ry = fwdY + rgtY * ax + upY * ay;
+                float rz = fwdZ + rgtZ * ax + upZ * ay;
+                float invLen = 1.0f / (float)Math.Sqrt(rx * rx + ry * ry + rz * rz);
+                float rdx = rx * invLen, rdy = ry * invLen, rdz = rz * invLen;
+
+                int mx = (int)Math.Floor(camX), my = (int)Math.Floor(camY), mz = (int)Math.Floor(camZ);
+                float ddx = Math.Abs(rdx) < 1e-6f ? 1e30f : Math.Abs(1f / rdx);
+                float ddy = Math.Abs(rdy) < 1e-6f ? 1e30f : Math.Abs(1f / rdy);
+                float ddz = Math.Abs(rdz) < 1e-6f ? 1e30f : Math.Abs(1f / rdz);
+                int stX = rdx < 0 ? -1 : 1, stY = rdy < 0 ? -1 : 1, stZ = rdz < 0 ? -1 : 1;
+                float sdx = rdx < 0 ? (camX - mx) * ddx : (mx + 1f - camX) * ddx;
+                float sdy = rdy < 0 ? (camY - my) * ddy : (my + 1f - camY) * ddy;
+                float sdz = rdz < 0 ? (camZ - mz) * ddz : (mz + 1f - camZ) * ddz;
+
+                bool hit = false;
+                float hitDist = maxDist;
+                float r = 0, g = 0, b = 0;
+                byte ach = (byte)' ';
+
+                for (int step = 0; step < maxSteps; step++) {
+                    int axis; float dist;
+                    if (sdx < sdy && sdx < sdz) { dist = sdx; sdx += ddx; mx += stX; axis = 0; }
+                    else if (sdy < sdz)         { dist = sdy; sdy += ddy; my += stY; axis = 1; }
+                    else                        { dist = sdz; sdz += ddz; mz += stZ; axis = 2; }
+                    if (dist > maxDist) break;
+                    if (my < 0) break;
+                    if (my >= WY) continue;
+
+                    byte bid = GetBlkFast(mx, my, mz);
+                    if (bid == 0) continue;
+                    if (bid == 8 && headInWater) continue;
+
+                    float u = 0.5f, v = 0.5f;
+                    int nx = 0, ny = 0, nz = 0;
+                    if (bid == 15) {
+                        float th, tu, tv; int tax;
+                        if (HitSubBox(camX, camY, camZ, rdx, rdy, rdz, mx + 0.42f, mx + 0.58f, my, my + 0.68f, mz + 0.42f, mz + 0.58f, maxDist, out th, out tu, out tv, out tax)) {
+                            hit = true; hitDist = th;
+                            float thy = (camY + rdy * th) - my;
+                            if (thy > 0.50f) { r = 255f; g = (thy > 0.58f) ? 242f : 168f; b = (thy > 0.58f) ? 140f : 42f; ach = (byte)'*'; }
+                            else { r = 138f; g = 96f; b = 48f; ach = (byte)'|'; }
+                            break;
+                        }
+                        continue;
+                    } else if (bid == 19 || bid == 20) {
+                        float dh, du, dv; int dax;
+                        bool hitD = (bid == 19)
+                            ? HitSubBox(camX, camY, camZ, rdx, rdy, rdz, mx, mx + 1f, my, my + 1f, mz + 0.40f, mz + 0.60f, maxDist, out dh, out du, out dv, out dax)
+                            : HitSubBox(camX, camY, camZ, rdx, rdy, rdz, mx, mx + 0.20f, my, my + 1f, mz, mz + 1f, maxDist, out dh, out du, out dv, out dax);
+                        if (!hitD) continue;
+                        dist = dh; u = du; v = dv; axis = dax;
+                        if (dax == 0) nx = -stX; else if (dax == 1) ny = -stY; else nz = -stZ;
+                    } else {
+                        float hx0 = camX + rdx * dist, hy0 = camY + rdy * dist, hz0 = camZ + rdz * dist;
+                        if (axis == 0) { u = hz0 - mz; v = hy0 - my; nx = -stX; }
+                        else if (axis == 1) { u = hx0 - mx; v = hz0 - mz; ny = -stY; }
+                        else { u = hx0 - mx; v = hy0 - my; nz = -stZ; }
+                        u = ClampF(u, 0f, 0.999f); v = ClampF(v, 0f, 0.999f);
+                    }
+
+                    if (bid == 18) {
+                        bool frame = (u < 0.12f || u > 0.88f || v < 0.12f || v > 0.88f);
+                        bool glint = (Math.Abs(u - v) < 0.07f && u > 0.24f && u < 0.52f);
+                        if (!frame && !glint) continue;
+                    }
+
+                    SampleBlockTex(bid, axis, ny, u, v, animT, out r, out g, out b, out ach);
+
+                    float faceShd = (axis == 1) ? (ny > 0 ? 1.06f : 0.56f) : (axis == 0 ? 0.88f : 0.76f);
+                    if (bid != 8 && bid != 6 && (u < 0.045f || u > 0.955f || v < 0.045f || v > 0.955f))
+                        faceShd *= 0.86f;
+
+                    float hx = camX + rdx * dist, hy = camY + rdy * dist, hz = camZ + rdz * dist;
+                    int lx = mx + nx, ly = my + ny, lz = mz + nz;
+                    float sL = GetSunFast(lx, ly, lz) / 15.0f;
+                    float tL = GetTorchFast(lx, ly, lz) / 15.0f;
+
+                    // Ray-traced real-time directional sun shadow
+                    float rtShadow = 1.0f;
+                    if (useRT && !isNight && sunY > 0.10f && sL > 0.15f && bid != 8 && dist < 24.0f) {
+                        rtShadow = TraceSunShadow(hx + nx * 0.03f, hy + ny * 0.03f, hz + nz * 0.03f, sunX, sunY, sunZ);
+                    }
+
+                    float sunAmt = sL * dayFac * rtShadow;
+                    float trcAmt = tL * torchFlicker;
+                    float litR = Math.Min(1.25f, 0.10f + sunAmt * sunLR + trcAmt * 1.18f);
+                    float litG = Math.Min(1.25f, 0.11f + sunAmt * sunLG + trcAmt * 0.74f);
+                    float litB = Math.Min(1.25f, 0.15f + sunAmt * sunLB + trcAmt * 0.30f);
+
+                    r *= faceShd * litR; g *= faceShd * litG; b *= faceShd * litB;
+
+                    // Ray-traced Fresnel water reflection
+                    if (useRT && bid == 8 && axis == 1 && ny > 0 && dist < 24.0f) {
+                        float wv = (float)Math.Sin(hx * 3.1f + animT * 2.6f) * 0.06f;
+                        float refX = rdx + wv, refY = Math.Abs(rdy), refZ = rdz - wv;
+                        float rInv = 1f / (float)Math.Sqrt(refX * refX + refY * refY + refZ * refZ);
+                        float rr, rg, rb;
+                        TraceWaterReflection(hx, hy + 0.03f, hz, refX * rInv, refY * rInv, refZ * rInv,
+                            dayFac, sunX, sunY, sunZ, sunLR, sunLG, sunLB, skyTR, skyTG, skyTB, skyHR, skyHG, skyHB, isNight, animT,
+                            out rr, out rg, out rb);
+                        float om = 1f - Math.Abs(rdy);
+                        float fres = 0.24f + 0.54f * (om * om * om);
+                        r = r + (rr - r) * fres;
+                        g = g + (rg - g) * fres;
+                        b = b + (rb - b) * fres;
+                    }
+
+                    // Target outline & 9-stage progressive mining crack effect
+                    if (hasAim && mx == aBX && my == aBY && mz == aBZ) {
+                        if (u < 0.065f || u > 0.935f || v < 0.065f || v > 0.935f) {
+                            r = 255f; g = 238f; b = 96f; ach = (byte)'+';
+                        } else if (mX == mx && mY == my && mZ == mz && mProg > 0.02f) {
+                            float du = u - 0.5f, dv = v - 0.5f;
+                            float rad = (float)Math.Sqrt(du * du + dv * dv);
+                            float reach = 0.12f + mProg * 0.58f;
+                            bool crack = false;
+                            if (rad < reach) {
+                                if (Math.Abs(du - dv) < 0.045f + mProg * 0.04f) crack = true;
+                                if (mProg > 0.22f && Math.Abs(du + dv) < 0.045f + mProg * 0.04f) crack = true;
+                                if (mProg > 0.45f && (Math.Abs(du) < 0.035f || Math.Abs(dv) < 0.035f)) crack = true;
+                                if (mProg > 0.72f && Math.Abs(rad - 0.28f) < 0.045f) crack = true;
+                            }
+                            if (crack) { r *= 0.20f; g *= 0.20f; b *= 0.20f; ach = (byte)'X'; }
+                        }
+                    }
+
+                    if (dist > fogStart) {
+                        float ft = ClampF((dist - fogStart) / (maxDist - fogStart), 0f, 1f);
+                        ft *= ft;
+                        r += (skyHR - r) * ft; g += (skyHG - g) * ft; b += (skyHB - b) * ft;
+                    }
+
+                    hit = true; hitDist = dist;
+                    break;
+                }
+
+                int idx = rowOff + sx;
+                if (!hit) {
+                    float grad = ClampF(rdy * 1.85f, 0f, 1f);
+                    r = skyHR + (skyTR - skyHR) * grad;
+                    g = skyHG + (skyTG - skyHG) * grad;
+                    b = skyHB + (skyTB - skyHB) * grad;
+
+                    float sunDot = rdx * sunX + rdy * sunY + rdz * sunZ;
+                    if (sunDot > 0.992f) {
+                        r = isNight ? 232f : 255f; g = isNight ? 240f : 252f; b = isNight ? 255f : 210f; ach = (byte)'@';
+                    } else if (sunDot > 0.96f) {
+                        float halo = (sunDot - 0.96f) / 0.032f; halo *= halo;
+                        r += (255f - r) * halo * 0.45f;
+                        g += ((isNight ? 245f : 228f) - g) * halo * 0.40f;
+                        b += ((isNight ? 255f : 168f) - b) * halo * 0.35f;
+                    }
+
+                    if (rdy > 0.08f) {
+                        if (isNight) {
+                            int hx2 = (int)Math.Floor(rdx * 95f), hy2 = (int)Math.Floor(rdy * 95f), hz2 = (int)Math.Floor(rdz * 95f);
+                            int sh = ((hx2 * 73856093) ^ (hy2 * 19349663) ^ (hz2 * 83492791)) & 511;
+                            if (sh == 7) { r = 232f; g = 242f; b = 255f; ach = (byte)'.'; }
+                        } else {
+                            float cx2 = (rdx / (rdy + 0.25f)) * 2.4f + animT * 0.05f;
+                            float cz2 = (rdz / (rdy + 0.25f)) * 2.4f;
+                            float cl = (float)(Math.Sin(cx2 * 1.4f) * Math.Cos(cz2 * 1.3f) + Math.Sin((cx2 + cz2) * 0.7f) * 0.6f);
+                            if (cl > 0.68f) {
+                                float cf = ClampF((cl - 0.68f) * 2.6f, 0f, 0.85f) * ClampF((rdy - 0.08f) * 4f, 0f, 1f);
+                                r += (248f - r) * cf; g += (246f - g) * cf; b += (250f - b) * cf;
+                                if (cf > 0.35f) ach = (byte)'~';
+                            }
+                        }
+                    } else if (rdy < -0.02f) {
+                        float gd = ClampF(-rdy * 3.0f, 0f, 0.6f);
+                        r *= (1f - gd * 0.5f); g *= (1f - gd * 0.4f); b *= (1f - gd * 0.25f);
+                    }
+                    zbuf[idx] = 999f;
+                } else {
+                    zbuf[idx] = hitDist * invLen;
+                }
+
+                if (headInWater) { r = r * 0.42f + 16f; g = g * 0.68f + 46f; b = b * 0.88f + 98f; }
+                pixR[idx] = ClampB(r); pixG[idx] = ClampB(g); pixB[idx] = ClampB(b);
+                if (!useHd) {
+                    pixFgR[idx] = ClampB(r * 0.62f + 78f);
+                    pixFgG[idx] = ClampB(g * 0.62f + 78f);
+                    pixFgB[idx] = ClampB(b * 0.62f + 78f);
+                    pixCh[idx] = ach;
+                }
+            }
+        });
+
+        for (int i = 0; i < ents.Count; i++) {
+            Entity e = ents[i];
+            if (!e.Alive) continue;
+            float dx = e.X - camX, dy = e.Y - camY, dz = e.Z - camZ;
+            float cz = dx * fwdX + dy * fwdY + dz * fwdZ;
+            if (cz < 0.42f || cz > maxDist - 1.5f) continue;
+            float cx = dx * rgtX + dy * rgtY + dz * rgtZ;
+            float cy = dx * upX + dy * upY + dz * upZ;
+            DrawEntitySprite(e, cx, cy, cz, fovX, fovY, dayFac, sunLR, sunLG, sunLB, skyHR, skyHG, skyHB, maxDist);
+        }
+
+        DrawFirstPersonHand();
+
+        int mxC = pixW / 2, myC = pixH / 2;
+        byte crR = (aimEnt != null) ? (byte)255 : (hasAimBlk ? (byte)255 : (byte)248);
+        byte crG = (aimEnt != null) ? (byte)64  : (hasAimBlk ? (byte)236 : (byte)248);
+        byte crB = (aimEnt != null) ? (byte)64  : (hasAimBlk ? (byte)68  : (byte)248);
+        if (hdMode) {
+            for (int d = -1; d <= 1; d++) {
+                PutHandPx(mxC + d, myC, crR, crG, crB, (byte)'+');
+                PutHandPx(mxC, myC + d, crR, crG, crB, (byte)'+');
+            }
+        } else {
+            int mid = myC * pixW + mxC;
+            pixFgR[mid] = crR; pixFgG[mid] = crG; pixFgB[mid] = crB; pixCh[mid] = (byte)'+';
+        }
+
+        outPos = 0;
+        AppendAscii("\x1b[H");
+
+        string dirStr = "N";
+        float deg = ((yaw * 180f / (float)Math.PI) % 360f + 360f) % 360f;
+        if (deg >= 45 && deg < 135) dirStr = "E";
+        else if (deg >= 135 && deg < 225) dirStr = "S";
+        else if (deg >= 225 && deg < 315) dirStr = "W";
+        string hearts = new string('#', Math.Max(0, hp / 2)) + new string('.', Math.Max(0, 5 - hp / 2));
+        string hdr = string.Format(" MC3D-RT | {0}FPS {1}x{2} {3} RT:{4} | {5} | XYZ:{6},{7},{8} {9} | HP:[{10}] Food:{11}",
+            (int)Math.Round(fpsDisp), pixW, pixH, hdMode ? "HD" : "ASC", rtEnabled ? "ON" : "OFF",
+            phaseName, (int)Math.Floor(px), (int)Math.Floor(py), (int)Math.Floor(pz), dirStr, hearts, GetInv("Food"));
+        AppendFgBgRgb(240, 250, 240, 24, 92, 48);
+        AppendAscii(Pad(hdr, vw));
+        AppendAscii("\x1b[0m\r\n");
+
+        string[] modal = null; int modalW = 0, modalH = 0, mX0 = 0, mY0 = 0; int[] mCols = null;
+        if (craftOpen) {
+            modal = BuildCraftModal(out modalW, out modalH, out mCols);
+            mX0 = Math.Max(0, (vw - modalW) / 2);
+            mY0 = Math.Max(0, (vh - modalH) / 2);
+        }
+
+        for (int cy = 0; cy < vh; cy++) {
+            int lastFR = -1, lastFG = -1, lastFB = -1;
+            int lastBR = -1, lastBG = -1, lastBB = -1;
+            bool inModalRow = (craftOpen && cy >= mY0 && cy < mY0 + modalH);
+            string mStr = inModalRow ? modal[cy - mY0] : null;
+            int mColType = inModalRow ? mCols[cy - mY0] : 0;
+
+            if (hdMode) {
+                int rowT = (cy * 2) * pixW, rowB = (cy * 2 + 1) * pixW;
+                for (int cx = 0; cx < vw; cx++) {
+                    if (inModalRow && cx >= mX0 && cx < mX0 + modalW) {
+                        int mfr = 236, mfg = 240, mfb = 244, mbr = 24, mbg = 28, mbb = 36;
+                        if (mColType == 1) { mfr = 252; mfg = 224; mfb = 76; }
+                        else if (mColType == 2) { mfr = 124; mfg = 220; mfb = 252; }
+                        else if (mColType == 3) { mfr = 112; mfg = 244; mfb = 116; }
+                        else if (mColType == 4) { mfr = 132; mfg = 136; mfb = 144; }
+                        else if (mColType == 5) { mfr = 188; mfg = 196; mfb = 208; }
+                        if (mfr != lastFR || mfg != lastFG || mfb != lastFB || mbr != lastBR || mbg != lastBG || mbb != lastBB) {
+                            AppendFgBgRgb(mfr, mfg, mfb, mbr, mbg, mbb);
+                            lastFR = mfr; lastFG = mfg; lastFB = mfb; lastBR = mbr; lastBG = mbg; lastBB = mbb;
+                        }
+                        AppendByte((byte)mStr[cx - mX0]);
+                        continue;
+                    }
+                    int iT = rowT + cx, iB = rowB + cx;
+                    int r1 = pixR[iT] & 252, g1 = pixG[iT] & 252, b1 = pixB[iT] & 252;
+                    int r2 = pixR[iB] & 252, g2 = pixG[iB] & 252, b2 = pixB[iB] & 252;
+                    if (r1 == r2 && g1 == g2 && b1 == b2) {
+                        if (r2 != lastBR || g2 != lastBG || b2 != lastBB) {
+                            AppendBgRgb(r2, g2, b2); lastBR = r2; lastBG = g2; lastBB = b2;
+                        }
+                        AppendByte((byte)' ');
+                    } else {
+                        bool fChg = (r1 != lastFR || g1 != lastFG || b1 != lastFB);
+                        bool bChg = (r2 != lastBR || g2 != lastBG || b2 != lastBB);
+                        if (fChg && bChg) { AppendFgBgRgb(r1, g1, b1, r2, g2, b2); lastFR = r1; lastFG = g1; lastFB = b1; lastBR = r2; lastBG = g2; lastBB = b2; }
+                        else if (fChg) { AppendFgRgb(r1, g1, b1); lastFR = r1; lastFG = g1; lastFB = b1; }
+                        else if (bChg) { AppendBgRgb(r2, g2, b2); lastBR = r2; lastBG = g2; lastBB = b2; }
+                        outBuf[outPos++] = 0xE2; outBuf[outPos++] = 0x96; outBuf[outPos++] = 0x80;
+                    }
+                }
+            } else {
+                int rowOff = cy * pixW;
+                for (int cx = 0; cx < vw; cx++) {
+                    if (inModalRow && cx >= mX0 && cx < mX0 + modalW) {
+                        int mfr = 236, mfg = 240, mfb = 244, mbr = 24, mbg = 28, mbb = 36;
+                        if (mColType == 1) { mfr = 252; mfg = 224; mfb = 76; }
+                        else if (mColType == 2) { mfr = 124; mfg = 220; mfb = 252; }
+                        else if (mColType == 3) { mfr = 112; mfg = 244; mfb = 116; }
+                        else if (mColType == 4) { mfr = 132; mfg = 136; mfb = 144; }
+                        else if (mColType == 5) { mfr = 188; mfg = 196; mfb = 208; }
+                        if (mfr != lastFR || mfg != lastFG || mfb != lastFB || mbr != lastBR || mbg != lastBG || mbb != lastBB) {
+                            AppendFgBgRgb(mfr, mfg, mfb, mbr, mbg, mbb);
+                            lastFR = mfr; lastFG = mfg; lastFB = mfb; lastBR = mbr; lastBG = mbg; lastBB = mbb;
+                        }
+                        AppendByte((byte)mStr[cx - mX0]);
+                        continue;
+                    }
+                    int idx = rowOff + cx;
+                    int pbr = pixR[idx] & 252, pbg = pixG[idx] & 252, pbb = pixB[idx] & 252;
+                    byte ch = pixCh[idx];
+                    if (ch == (byte)' ') {
+                        if (pbr != lastBR || pbg != lastBG || pbb != lastBB) { AppendBgRgb(pbr, pbg, pbb); lastBR = pbr; lastBG = pbg; lastBB = pbb; }
+                        AppendByte((byte)' ');
+                    } else {
+                        int pfr = pixFgR[idx] & 252, pfg = pixFgG[idx] & 252, pfb = pixFgB[idx] & 252;
+                        bool fChg = (pfr != lastFR || pfg != lastFG || pfb != lastFB);
+                        bool bChg = (pbr != lastBR || pbg != lastBG || pbb != lastBB);
+                        if (fChg && bChg) { AppendFgBgRgb(pfr, pfg, pfb, pbr, pbg, pbb); lastFR = pfr; lastFG = pfg; lastFB = pfb; lastBR = pbr; lastBG = pbg; lastBB = pbb; }
+                        else if (fChg) { AppendFgRgb(pfr, pfg, pfb); lastFR = pfr; lastFG = pfg; lastFB = pfb; }
+                        else if (bChg) { AppendBgRgb(pbr, pbg, pbb); lastBR = pbr; lastBG = pbg; lastBB = pbb; }
+                        AppendByte(ch);
+                    }
+                }
+            }
+            AppendAscii("\x1b[0m\r\n");
+        }
+
+        string tgt = "Sky";
+        if (aimEnt != null) tgt = EntName(aimEnt.Kind) + "(" + aimEnt.HP + "/" + aimEnt.MaxHP + ")";
+        else if (hasAimBlk) {
+            byte ab = GetBlkFast(aimBX, aimBY, aimBZ);
+            tgt = BName[ab];
+            if (ab == 14 || ab == 19 || ab == 20 || ab == 21 || ab == 22 || ab == 23 || ab == 24) tgt += "[E]";
+        }
+        string rightTxt = msg;
+        if (mineProgress > 0.01f) {
+            int filled = ClampI((int)(mineProgress * 12), 0, 12);
+            rightTxt = "Mining [" + new string('#', filled) + new string('.', 12 - filled) + "] " + (int)(mineProgress * 100) + "%";
+        }
+        string info = string.Format(" Aim:{0} | Stk:{1} Cl:{2} Ir:{3} Di:{4} | {5}",
+            Pad(tgt, 13), GetInv("Stick"), GetInv("Coal"), GetInv("Iron"), GetInv("Diamond"), rightTxt);
+        AppendFgBgRgb(182, 244, 168, 28, 32, 38);
+        AppendAscii(Pad(info, vw));
+        AppendAscii("\x1b[0m\r\n");
+
+        List<string> slots = GetHotbar();
+        int maxPg = Math.Max(0, (slots.Count - 1) / 9);
+        if (hbPage > maxPg) hbPage = 0;
+        int start = hbPage * 9, used = 0;
+        string pg = " P" + (hbPage + 1) + " ";
+        AppendFgBgRgb(160, 170, 184, 20, 22, 26);
+        AppendAscii(pg); used += pg.Length;
+        for (int i = 0; i < 9; i++) {
+            int si = start + i;
+            if (si >= slots.Count) break;
+            string k = slots[si];
+            ItemDef id = items[k];
+            string cnt = (id.Type == "Block") ? (":" + GetInv(k)) : "";
+            string lbl = (i + 1) + ":" + id.Name + cnt;
+            string tok = (k == selKey) ? ("[" + lbl + "]") : (" " + lbl + " ");
+            if (used + tok.Length > vw) break;
+            if (k == selKey) AppendFgBgRgb(20, 24, 28, 248, 212, 64);
+            else AppendFgBgRgb(220, 224, 232, 46, 50, 58);
+            AppendAscii(tok);
+            used += tok.Length;
+        }
+        if (used < vw) { AppendBgRgb(20, 22, 26); for (int i = used; i < vw; i++) AppendByte((byte)' '); }
+        AppendAscii("\x1b[0m\r\n");
+
+        string tip = " WASD:Move Spc:Jump Arrows/IJKL:Look F(Hold):Mine/Hit E:Interact/Place R:ForcePlace C:Craft H:Eat G:HD T:Time X:RT V:Dist N:New Esc:Quit";
+        AppendFgBgRgb(164, 174, 188, 16, 18, 22);
+        AppendAscii(Pad(tip, vw));
+        AppendAscii("\x1b[0m");
+
+        stdout.Write(outBuf, 0, outPos);
+        stdout.Flush();
+    }
+
+    static bool IsTerminalFocused() {
+        try {
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return false;
+            IntPtr cw = GetConsoleWindow();
+            if (cw != IntPtr.Zero && fg == cw) return true;
+            StringBuilder sb = new StringBuilder(64);
+            GetClassName(fg, sb, 64);
+            string cls = sb.ToString();
+            return cls.IndexOf("CASCADIA", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cls.IndexOf("ConsoleWindowClass", StringComparison.OrdinalIgnoreCase) >= 0;
+        } catch { return false; }
+    }
+    static bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+    public static void Run() {
+        try {
+            SetConsoleOutputCP(65001);
+            Console.OutputEncoding = Encoding.UTF8;
+            IntPtr h = GetStdHandle(-11);
+            uint m;
+            if (GetConsoleMode(h, out m)) SetConsoleMode(h, m | 4);
+        } catch {}
+
+        bool isWT = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WT_SESSION"));
+        hdMode = isWT;
+        farView = true;
+        rtEnabled = true;
+        timeMode = 0; // Continuous Day/Night Auto
+
+        if (!isWT) {
+            try {
+                int tw = Math.Min(132, Console.LargestWindowWidth);
+                int th = Math.Min(38, Console.LargestWindowHeight);
+                if (Console.BufferWidth < tw) Console.BufferWidth = tw;
+                if (Console.BufferHeight < th) Console.BufferHeight = th;
+                Console.SetWindowSize(tw, th);
+            } catch {}
+        }
+
+        stdout = Console.OpenStandardOutput();
+        InitDefs();
+        EnsureBuffers();
+
+        Console.CursorVisible = false;
+        Console.Clear();
+        NewWorld();
+        running = true;
+
+        Stopwatch sw = Stopwatch.StartNew();
+        double prevSec = sw.Elapsed.TotalSeconds;
+        fpsDisp = 60f; fpsFrames = 0; fpsAccum = 0f;
+
+        try {
+            while (running) {
+                double nowSec = sw.Elapsed.TotalSeconds;
+                float dt = ClampF((float)(nowSec - prevSec), 0.004f, 0.055f);
+                prevSec = nowSec;
+                gameTime += dt;
+                if (timeMode == 0 && !craftOpen) dayClock = (dayClock + dt / 180.0f) % 1.0f;
+
+                fpsFrames++; fpsAccum += dt;
+                if (fpsAccum >= 0.35f) { fpsDisp = fpsFrames / fpsAccum; fpsFrames = 0; fpsAccum = 0f; }
+
+                bool focused = IsTerminalFocused();
+                bool mvF = false, mvB = false, mvL = false, mvR = false, jmp = false, holdMine = false;
+                float turnX = 0f, turnY = 0f;
+
+                if (focused && !craftOpen) {
+                    mvF = KeyDown(0x57); mvB = KeyDown(0x53); mvL = KeyDown(0x41); mvR = KeyDown(0x44);
+                    jmp = KeyDown(0x20);
+                    holdMine = KeyDown(0x46) || KeyDown(0x0D);
+                    if (KeyDown(0x25) || KeyDown(0x4A)) turnX -= 1f;
+                    if (KeyDown(0x27) || KeyDown(0x4C)) turnX += 1f;
+                    if (KeyDown(0x26) || KeyDown(0x49)) turnY += 1f;
+                    if (KeyDown(0x28) || KeyDown(0x4B)) turnY -= 1f;
+                }
+
+                while (Console.KeyAvailable) {
+                    ConsoleKeyInfo ki = Console.ReadKey(true);
+                    ConsoleKey k = ki.Key;
+                    if (k == ConsoleKey.Escape) {
+                        if (craftOpen) craftOpen = false;
+                        else { running = false; break; }
+                        continue;
+                    }
+                    if (k == ConsoleKey.C) { craftOpen = !craftOpen; continue; }
+
+                    if (craftOpen) {
+                        int n = -1;
+                        if (k >= ConsoleKey.D1 && k <= ConsoleKey.D9) n = (int)(k - ConsoleKey.D1);
+                        else if (k >= ConsoleKey.NumPad1 && k <= ConsoleKey.NumPad9) n = (int)(k - ConsoleKey.NumPad1);
+                        if (n >= 0) DoCraft(n);
+                        continue;
+                    }
+
+                    switch (k) {
+                        case ConsoleKey.W: if (!focused) mvF = true; break;
+                        case ConsoleKey.S: if (!focused) mvB = true; break;
+                        case ConsoleKey.A: if (!focused) mvL = true; break;
+                        case ConsoleKey.D: if (!focused) mvR = true; break;
+                        case ConsoleKey.Spacebar: jmp = true; break;
+                        case ConsoleKey.LeftArrow:  case ConsoleKey.J: if (!focused) turnX -= 2.5f; break;
+                        case ConsoleKey.RightArrow: case ConsoleKey.L: if (!focused) turnX += 2.5f; break;
+                        case ConsoleKey.UpArrow:    case ConsoleKey.I: if (!focused) turnY += 2.5f; break;
+                        case ConsoleKey.DownArrow:  case ConsoleKey.K: if (!focused) turnY -= 2.5f; break;
+                        case ConsoleKey.F: case ConsoleKey.Enter: holdMine = true; break;
+                        case ConsoleKey.E: DoPlace(true); break;
+                        case ConsoleKey.R: DoPlace(false); break;
+                        case ConsoleKey.G:
+                            hdMode = !hdMode;
+                            msg = hdMode ? "Render: HD Half-Block (2x Res)" : "Render: Truecolor ASCII";
+                            break;
+                        case ConsoleKey.X:
+                            rtEnabled = !rtEnabled;
+                            msg = rtEnabled ? "Ray Tracing: ON (Shadows + Water Reflections)" : "Ray Tracing: OFF (+FPS)";
+                            break;
+                        case ConsoleKey.T:
+                            timeMode = (timeMode + 1) % 4;
+                            string[] tn = { "Auto Day/Night Cycle", "Fixed Day", "Fixed Sunset", "Fixed Night (Mobs Spawn!)" };
+                            msg = "Time: " + tn[timeMode];
+                            break;
+                        case ConsoleKey.V:
+                            farView = !farView;
+                            msg = farView ? "View Distance: Far (34)" : "View Distance: Fast (23)";
+                            break;
+                        case ConsoleKey.H:
+                            if (GetInv("Food") > 0 && hp < maxHp) {
+                                AddInv("Food", -1); hp = Math.Min(maxHp, hp + 4);
+                                msg = "Ate Food! (+4 HP)";
+                            } else msg = (hp >= maxHp) ? "HP is full!" : "No Food (hunt animals)!";
+                            break;
+                        case ConsoleKey.N: NewWorld(); break;
+                        case ConsoleKey.Tab:
+                            List<string> sl = GetHotbar();
+                            int mp = Math.Max(0, (sl.Count - 1) / 9);
+                            if (mp > 0) hbPage = (hbPage + 1) % (mp + 1);
+                            break;
+                        default:
+                            int sNum = -1;
+                            if (k >= ConsoleKey.D1 && k <= ConsoleKey.D9) sNum = (int)(k - ConsoleKey.D1);
+                            else if (k >= ConsoleKey.NumPad1 && k <= ConsoleKey.NumPad9) sNum = (int)(k - ConsoleKey.NumPad1);
+                            if (sNum >= 0) {
+                                List<string> slots = GetHotbar();
+                                int idx = hbPage * 9 + sNum;
+                                if (idx < slots.Count) {
+                                    selKey = slots[idx];
+                                    msg = "Selected " + items[selKey].Name;
+                                }
+                            }
+                            break;
+                    }
+                }
+
+                float dayFac, sunX, sunY, sunZ, sunLR, sunLG, sunLB;
+                byte skyTR, skyTG, skyTB, skyHR, skyHG, skyHB;
+                bool isNight; string phaseName;
+                GetTimeEnv(out dayFac, out sunX, out sunY, out sunZ,
+                    out skyTR, out skyTG, out skyTB, out skyHR, out skyHG, out skyHB,
+                    out sunLR, out sunLG, out sunLB, out isNight, out phaseName);
+
+                if (!craftOpen) {
+                    if (jmp) jumpBuf = 0.12f;
+                    if (turnX != 0f) yaw += turnX * 2.25f * dt;
+                    if (turnY != 0f) pitch = ClampF(pitch + turnY * 1.65f * dt, -1.15f, 1.15f);
+
+                    float fx = (float)Math.Sin(yaw), fz = (float)Math.Cos(yaw);
+                    float rx = (float)Math.Cos(yaw), rz = -(float)Math.Sin(yaw);
+                    float mxDir = 0f, mzDir = 0f;
+                    if (mvF) { mxDir += fx; mzDir += fz; }
+                    if (mvB) { mxDir -= fx; mzDir -= fz; }
+                    if (mvR) { mxDir += rx; mzDir += rz; }
+                    if (mvL) { mxDir -= rx; mzDir -= rz; }
+                    float mLen = (float)Math.Sqrt(mxDir * mxDir + mzDir * mzDir);
+                    if (mLen > 0.01f) {
+                        float accel = 58.0f * dt;
+                        vx += (mxDir / mLen) * accel; vz += (mzDir / mLen) * accel;
+                        float hSpd = (float)Math.Sqrt(vx * vx + vz * vz);
+                        if (hSpd > 6.2f) { vx = vx / hSpd * 6.2f; vz = vz / hSpd * 6.2f; }
+                    }
+
+                    UpdateMining(holdMine, dt);
+                    UpdatePhysicsAndEntities(dt, dayFac);
+                }
+
+                RenderFrame(dayFac, sunX, sunY, sunZ, skyTR, skyTG, skyTB, skyHR, skyHG, skyHB, sunLR, sunLG, sunLB, isNight, phaseName);
+
+                double frameMs = (sw.Elapsed.TotalSeconds - nowSec) * 1000.0;
+                int sleepMs = (int)(11.0 - frameMs);
+                if (sleepMs > 0) Thread.Sleep(sleepMs);
+            }
+        } finally {
+            Console.Write("\x1b[0m");
+            Console.CursorVisible = true;
+            Console.Clear();
+            Console.WriteLine("Thanks for playing Minecraft 3D RT! (Seed: " + seed + ")");
+        }
+    }
+}
+'@
+Add-Type -TypeDefinition $code -Language CSharp
+}
+[PsMc3DRT]::Run()
+}
