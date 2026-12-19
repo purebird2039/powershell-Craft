@@ -16,7 +16,7 @@ readme_content = """# ⛏️ PowerShell Craft
 
 ### 🚀 How to Play
 
-1. Copy the entire script from [`powershell-craft.ps1`](powershell-craft.ps1).
+1. Copy the entire script
 2. Paste it into **Windows PowerShell** (or **Windows Terminal**).
 3. Press **ENTER** to play.
 
@@ -99,7 +99,7 @@ readme_content = """# ⛏️ PowerShell Craft
 
 ### 🚀 실행 방법
 
-1. [`powershell-craft.ps1`](powershell-craft.ps1)의 스크립트를 복사합니다.
+1. 스크립트를 복사합니다.
 2. **Windows PowerShell**(또는 **Windows 터미널**)에 붙여넣습니다.
 3. **ENTER**를 눌러 플레이하세요.
 
