@@ -25,11 +25,6 @@
 2. Copy the script from this repository and paste it into the PowerShell window.
 3. Press **ENTER** to play.
 
-**Option 2 — Run Directly via One-Liner** *(Update `<script.ps1>` to match your file name)*
-```powershell
-irm https://raw.githubusercontent.com/purebird2039/powershell-minecraft/main/<script.ps1> | iex
-```
-
 ---
 
 ### ✨ Features
@@ -113,11 +108,6 @@ irm https://raw.githubusercontent.com/purebird2039/powershell-minecraft/main/<sc
 1. **Windows 터미널(PowerShell)** 또는 **Windows PowerShell**을 엽니다.
 2. 이 저장소의 스크립트를 복사해 Windows PowerShell에 붙여넣습니다.
 3. **ENTER**를 눌러 플레이하세요.
-
-**방법 2 — 한 줄 명령어로 바로 실행** *(`<script.ps1>`을 실제 파일명으로 수정하세요)*
-```powershell
-irm https://raw.githubusercontent.com/purebird2039/powershell-minecraft/main/<script.ps1> | iex
-```
 
 ---
 
